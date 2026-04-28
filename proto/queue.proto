@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package queue;
+
+option go_package = "job-queue/proto";
+
+enum JobStatus {
+  PENDING   = 0;
+  RUNNING   = 1;
+  COMPLETED = 2;
+  FAILED    = 3;
+}
+
+message Job {
+  string    id          = 1;
+  bytes     payload     = 2;
+  JobStatus status      = 3;
+  int32     retry_count = 4;
+}
+
+message PollJobRequest {}
+
+message PollJobResponse {
+  Job job = 1;
+}
+
+message CompleteJobRequest {
+  string id = 1;
+}
+
+message CompleteJobResponse {}
+
+message FailJobRequest {
+  string id     = 1;
+  string reason = 2;
+}
+
+message FailJobResponse {}
+
+service JobQueue {
+  rpc PollJob     (PollJobRequest)     returns (PollJobResponse);
+  rpc CompleteJob (CompleteJobRequest) returns (CompleteJobResponse);
+  rpc FailJob     (FailJobRequest)     returns (FailJobResponse);
+}
