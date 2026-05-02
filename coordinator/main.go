@@ -12,17 +12,24 @@ import (
 
 	pb "job-queue/proto"
 	"job-queue/internal/queue"
+	"job-queue/internal/store"
 )
 
-const listenAddr = ":50051"
+const (
+	listenAddr = ":50051"
+	dbPath     = "jobs.db"
+)
 
-// server implements the generated pb.JobQueueServer interface.
+// server implements pb.JobQueueServer, combining the in-memory queue with
+// SQLite persistence so every state change is durable.
 type server struct {
 	pb.UnimplementedJobQueueServer
 	q *queue.Queue
+	s *store.Store
 }
 
-// PollJob hands the next pending job to a worker.
+// PollJob transitions the next pending job to RUNNING, persists the change,
+// and returns the job to the worker.
 func (s *server) PollJob(_ context.Context, _ *pb.PollJobRequest) (*pb.PollJobResponse, error) {
 	job, err := s.q.Poll()
 	if err != nil {
@@ -32,11 +39,16 @@ func (s *server) PollJob(_ context.Context, _ *pb.PollJobRequest) (*pb.PollJobRe
 		return nil, status.Errorf(codes.Internal, "poll failed: %v", err)
 	}
 
-	log.Printf("dispatched job id=%s", job.Id)
+	if err := s.s.UpdateStatus(job); err != nil {
+		// Non-fatal: the job is already RUNNING in memory; log and continue.
+		log.Printf("coordinator: WARNING — could not persist RUNNING status for id=%s: %v", job.Id, err)
+	}
+
+	log.Printf("coordinator: dispatched job id=%s payload=%q", job.Id, job.Payload)
 	return &pb.PollJobResponse{Job: job}, nil
 }
 
-// CompleteJob marks a job as successfully finished.
+// CompleteJob marks a job done in both the in-memory queue and the database.
 func (s *server) CompleteJob(_ context.Context, req *pb.CompleteJobRequest) (*pb.CompleteJobResponse, error) {
 	if req.Id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
@@ -46,11 +58,16 @@ func (s *server) CompleteJob(_ context.Context, req *pb.CompleteJobRequest) (*pb
 		return nil, grpcErrFromQueue(err, req.Id)
 	}
 
-	log.Printf("completed job id=%s", req.Id)
+	job := &pb.Job{Id: req.Id, Status: pb.JobStatus_COMPLETED}
+	if err := s.s.UpdateStatus(job); err != nil {
+		log.Printf("coordinator: WARNING — could not persist COMPLETED status for id=%s: %v", req.Id, err)
+	}
+
+	log.Printf("coordinator: completed job id=%s", req.Id)
 	return &pb.CompleteJobResponse{}, nil
 }
 
-// FailJob marks a job as failed and records the reason.
+// FailJob marks a job failed in both the in-memory queue and the database.
 func (s *server) FailJob(_ context.Context, req *pb.FailJobRequest) (*pb.FailJobResponse, error) {
 	if req.Id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
@@ -60,7 +77,17 @@ func (s *server) FailJob(_ context.Context, req *pb.FailJobRequest) (*pb.FailJob
 		return nil, grpcErrFromQueue(err, req.Id)
 	}
 
-	log.Printf("failed job id=%s reason=%q", req.Id, req.Reason)
+	// Read the updated job back from the in-memory queue (retry_count already incremented).
+	updated, err := s.q.Get(req.Id)
+	if err != nil {
+		log.Printf("coordinator: WARNING — could not read updated job id=%s: %v", req.Id, err)
+		updated = &pb.Job{Id: req.Id, Status: pb.JobStatus_FAILED}
+	}
+	if err := s.s.UpdateStatus(updated); err != nil {
+		log.Printf("coordinator: WARNING — could not persist FAILED status for id=%s: %v", req.Id, err)
+	}
+
+	log.Printf("coordinator: failed job id=%s reason=%q", req.Id, req.Reason)
 	return &pb.FailJobResponse{}, nil
 }
 
@@ -77,24 +104,63 @@ func grpcErrFromQueue(err error, id string) error {
 }
 
 func main() {
+	// ── Store ─────────────────────────────────────────────────────────────────
+	st, err := store.Open(dbPath)
+	if err != nil {
+		log.Fatalf("coordinator: open store: %v", err)
+	}
+	defer st.Close()
+	log.Printf("coordinator: opened database %q", dbPath)
+
+	// ── In-memory queue ───────────────────────────────────────────────────────
 	q := queue.New()
 
-	// Seed a couple of demo jobs so workers have something to poll immediately.
-	for _, payload := range []string{"task-alpha", "task-beta", "task-gamma"} {
-		job, _ := q.Enqueue([]byte(payload))
-		log.Printf("enqueued job id=%s payload=%s", job.Id, payload)
+	// Replay any unfinished jobs (PENDING / RUNNING) from the previous run.
+	// Jobs that were RUNNING when the coordinator last crashed are reset to
+	// PENDING so they will be re-dispatched.
+	unfinished, err := st.GetUnfinished()
+	if err != nil {
+		log.Fatalf("coordinator: load unfinished jobs: %v", err)
+	}
+	for _, job := range unfinished {
+		if job.Status == pb.JobStatus_RUNNING {
+			log.Printf("coordinator: resetting crashed job id=%s to PENDING", job.Id)
+			job.Status = pb.JobStatus_PENDING
+			if err := st.UpdateStatus(job); err != nil {
+				log.Printf("coordinator: WARNING — could not reset id=%s: %v", job.Id, err)
+			}
+		}
+		if err := q.EnqueueExisting(job); err != nil {
+			log.Printf("coordinator: WARNING — could not replay id=%s: %v", job.Id, err)
+		}
+	}
+	if len(unfinished) > 0 {
+		log.Printf("coordinator: replayed %d unfinished job(s) from database", len(unfinished))
+	} else {
+		log.Printf("coordinator: no unfinished jobs in database — seeding demo jobs")
+		for _, payload := range []string{"task-alpha", "task-beta", "task-gamma"} {
+			job, err := q.Enqueue([]byte(payload))
+			if err != nil {
+				log.Fatalf("coordinator: enqueue: %v", err)
+			}
+			if err := st.Save(job); err != nil {
+				log.Fatalf("coordinator: save job: %v", err)
+			}
+			log.Printf("coordinator: enqueued job id=%s payload=%s", job.Id, payload)
+		}
 	}
 
+	// ── gRPC server ───────────────────────────────────────────────────────────
 	lis, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		log.Fatalf("failed to listen on %s: %v", listenAddr, err)
+		log.Fatalf("coordinator: listen on %s: %v", listenAddr, err)
 	}
 
 	grpcServer := grpc.NewServer()
-	pb.RegisterJobQueueServer(grpcServer, &server{q: q})
+	pb.RegisterJobQueueServer(grpcServer, &server{q: q, s: st})
 
-	log.Printf("coordinator starting — gRPC listening on %s", listenAddr)
+	log.Printf("coordinator: gRPC server listening on %s", listenAddr)
 	if err := grpcServer.Serve(lis); err != nil {
-		log.Fatalf("coordinator stopped: %v", err)
+		log.Fatalf("coordinator: server stopped: %v", err)
 	}
 }

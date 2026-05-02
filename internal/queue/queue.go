@@ -48,6 +48,21 @@ func (q *Queue) Enqueue(payload []byte) (*pb.Job, error) {
 	return job, nil
 }
 
+// EnqueueExisting inserts a pre-constructed job (e.g. replayed from the store)
+// into the queue without allocating a new ID. The job's status is used as-is;
+// callers should reset RUNNING → PENDING before calling this on restart.
+func (q *Queue) EnqueueExisting(job *pb.Job) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if _, exists := q.jobs[job.Id]; exists {
+		return nil // idempotent
+	}
+	q.jobs[job.Id] = job
+	q.order = append(q.order, job.Id)
+	return nil
+}
+
 // Poll returns the next PENDING job, transitions it to RUNNING, and removes it
 // from the pending list. Returns ErrNoJobAvailable when the queue is empty.
 func (q *Queue) Poll() (*pb.Job, error) {
@@ -89,6 +104,20 @@ func (q *Queue) Complete(id string) error {
 
 	job.Status = pb.JobStatus_COMPLETED
 	return nil
+}
+
+// Get returns a shallow copy of the job for reading, or ErrJobNotFound.
+func (q *Queue) Get(id string) (*pb.Job, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	job, ok := q.jobs[id]
+	if !ok {
+		return nil, ErrJobNotFound
+	}
+	// Return a copy so callers cannot mutate internal state.
+	cp := *job
+	return &cp, nil
 }
 
 // Fail marks a RUNNING job as FAILED and records the failure reason in the
