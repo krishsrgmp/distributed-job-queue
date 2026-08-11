@@ -2,7 +2,7 @@
 // versions:
 // 	protoc-gen-go v1.36.11
 // 	protoc        v5.27.4
-// source: queue.proto
+// source: proto/queue.proto
 
 package proto
 
@@ -24,10 +24,11 @@ const (
 type JobStatus int32
 
 const (
-	JobStatus_PENDING   JobStatus = 0
-	JobStatus_RUNNING   JobStatus = 1
-	JobStatus_COMPLETED JobStatus = 2
-	JobStatus_FAILED    JobStatus = 3
+	JobStatus_PENDING            JobStatus = 0
+	JobStatus_RUNNING            JobStatus = 1
+	JobStatus_COMPLETED          JobStatus = 2
+	JobStatus_FAILED             JobStatus = 3
+	JobStatus_PERMANENTLY_FAILED JobStatus = 4
 )
 
 // Enum value maps for JobStatus.
@@ -37,12 +38,14 @@ var (
 		1: "RUNNING",
 		2: "COMPLETED",
 		3: "FAILED",
+		4: "PERMANENTLY_FAILED",
 	}
 	JobStatus_value = map[string]int32{
-		"PENDING":   0,
-		"RUNNING":   1,
-		"COMPLETED": 2,
-		"FAILED":    3,
+		"PENDING":            0,
+		"RUNNING":            1,
+		"COMPLETED":          2,
+		"FAILED":             3,
+		"PERMANENTLY_FAILED": 4,
 	}
 )
 
@@ -57,11 +60,11 @@ func (x JobStatus) String() string {
 }
 
 func (JobStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_queue_proto_enumTypes[0].Descriptor()
+	return file_proto_queue_proto_enumTypes[0].Descriptor()
 }
 
 func (JobStatus) Type() protoreflect.EnumType {
-	return &file_queue_proto_enumTypes[0]
+	return &file_proto_queue_proto_enumTypes[0]
 }
 
 func (x JobStatus) Number() protoreflect.EnumNumber {
@@ -70,7 +73,7 @@ func (x JobStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use JobStatus.Descriptor instead.
 func (JobStatus) EnumDescriptor() ([]byte, []int) {
-	return file_queue_proto_rawDescGZIP(), []int{0}
+	return file_proto_queue_proto_rawDescGZIP(), []int{0}
 }
 
 type Job struct {
@@ -79,13 +82,14 @@ type Job struct {
 	Payload       []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
 	Status        JobStatus              `protobuf:"varint,3,opt,name=status,proto3,enum=queue.JobStatus" json:"status,omitempty"`
 	RetryCount    int32                  `protobuf:"varint,4,opt,name=retry_count,json=retryCount,proto3" json:"retry_count,omitempty"`
+	RunAfter      int64                  `protobuf:"varint,5,opt,name=run_after,json=runAfter,proto3" json:"run_after,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Job) Reset() {
 	*x = Job{}
-	mi := &file_queue_proto_msgTypes[0]
+	mi := &file_proto_queue_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -97,7 +101,7 @@ func (x *Job) String() string {
 func (*Job) ProtoMessage() {}
 
 func (x *Job) ProtoReflect() protoreflect.Message {
-	mi := &file_queue_proto_msgTypes[0]
+	mi := &file_proto_queue_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -110,7 +114,7 @@ func (x *Job) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Job.ProtoReflect.Descriptor instead.
 func (*Job) Descriptor() ([]byte, []int) {
-	return file_queue_proto_rawDescGZIP(), []int{0}
+	return file_proto_queue_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *Job) GetId() string {
@@ -141,6 +145,13 @@ func (x *Job) GetRetryCount() int32 {
 	return 0
 }
 
+func (x *Job) GetRunAfter() int64 {
+	if x != nil {
+		return x.RunAfter
+	}
+	return 0
+}
+
 type PollJobRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -149,7 +160,7 @@ type PollJobRequest struct {
 
 func (x *PollJobRequest) Reset() {
 	*x = PollJobRequest{}
-	mi := &file_queue_proto_msgTypes[1]
+	mi := &file_proto_queue_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -161,7 +172,7 @@ func (x *PollJobRequest) String() string {
 func (*PollJobRequest) ProtoMessage() {}
 
 func (x *PollJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_queue_proto_msgTypes[1]
+	mi := &file_proto_queue_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -174,7 +185,7 @@ func (x *PollJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PollJobRequest.ProtoReflect.Descriptor instead.
 func (*PollJobRequest) Descriptor() ([]byte, []int) {
-	return file_queue_proto_rawDescGZIP(), []int{1}
+	return file_proto_queue_proto_rawDescGZIP(), []int{1}
 }
 
 type PollJobResponse struct {
@@ -186,7 +197,7 @@ type PollJobResponse struct {
 
 func (x *PollJobResponse) Reset() {
 	*x = PollJobResponse{}
-	mi := &file_queue_proto_msgTypes[2]
+	mi := &file_proto_queue_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -198,7 +209,7 @@ func (x *PollJobResponse) String() string {
 func (*PollJobResponse) ProtoMessage() {}
 
 func (x *PollJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_queue_proto_msgTypes[2]
+	mi := &file_proto_queue_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -211,7 +222,7 @@ func (x *PollJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PollJobResponse.ProtoReflect.Descriptor instead.
 func (*PollJobResponse) Descriptor() ([]byte, []int) {
-	return file_queue_proto_rawDescGZIP(), []int{2}
+	return file_proto_queue_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *PollJobResponse) GetJob() *Job {
@@ -230,7 +241,7 @@ type CompleteJobRequest struct {
 
 func (x *CompleteJobRequest) Reset() {
 	*x = CompleteJobRequest{}
-	mi := &file_queue_proto_msgTypes[3]
+	mi := &file_proto_queue_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -242,7 +253,7 @@ func (x *CompleteJobRequest) String() string {
 func (*CompleteJobRequest) ProtoMessage() {}
 
 func (x *CompleteJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_queue_proto_msgTypes[3]
+	mi := &file_proto_queue_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -255,7 +266,7 @@ func (x *CompleteJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteJobRequest.ProtoReflect.Descriptor instead.
 func (*CompleteJobRequest) Descriptor() ([]byte, []int) {
-	return file_queue_proto_rawDescGZIP(), []int{3}
+	return file_proto_queue_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *CompleteJobRequest) GetId() string {
@@ -273,7 +284,7 @@ type CompleteJobResponse struct {
 
 func (x *CompleteJobResponse) Reset() {
 	*x = CompleteJobResponse{}
-	mi := &file_queue_proto_msgTypes[4]
+	mi := &file_proto_queue_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -285,7 +296,7 @@ func (x *CompleteJobResponse) String() string {
 func (*CompleteJobResponse) ProtoMessage() {}
 
 func (x *CompleteJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_queue_proto_msgTypes[4]
+	mi := &file_proto_queue_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -298,7 +309,7 @@ func (x *CompleteJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteJobResponse.ProtoReflect.Descriptor instead.
 func (*CompleteJobResponse) Descriptor() ([]byte, []int) {
-	return file_queue_proto_rawDescGZIP(), []int{4}
+	return file_proto_queue_proto_rawDescGZIP(), []int{4}
 }
 
 type FailJobRequest struct {
@@ -311,7 +322,7 @@ type FailJobRequest struct {
 
 func (x *FailJobRequest) Reset() {
 	*x = FailJobRequest{}
-	mi := &file_queue_proto_msgTypes[5]
+	mi := &file_proto_queue_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -323,7 +334,7 @@ func (x *FailJobRequest) String() string {
 func (*FailJobRequest) ProtoMessage() {}
 
 func (x *FailJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_queue_proto_msgTypes[5]
+	mi := &file_proto_queue_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -336,7 +347,7 @@ func (x *FailJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FailJobRequest.ProtoReflect.Descriptor instead.
 func (*FailJobRequest) Descriptor() ([]byte, []int) {
-	return file_queue_proto_rawDescGZIP(), []int{5}
+	return file_proto_queue_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *FailJobRequest) GetId() string {
@@ -361,7 +372,7 @@ type FailJobResponse struct {
 
 func (x *FailJobResponse) Reset() {
 	*x = FailJobResponse{}
-	mi := &file_queue_proto_msgTypes[6]
+	mi := &file_proto_queue_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -373,7 +384,7 @@ func (x *FailJobResponse) String() string {
 func (*FailJobResponse) ProtoMessage() {}
 
 func (x *FailJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_queue_proto_msgTypes[6]
+	mi := &file_proto_queue_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -386,20 +397,101 @@ func (x *FailJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FailJobResponse.ProtoReflect.Descriptor instead.
 func (*FailJobResponse) Descriptor() ([]byte, []int) {
-	return file_queue_proto_rawDescGZIP(), []int{6}
+	return file_proto_queue_proto_rawDescGZIP(), []int{6}
 }
 
-var File_queue_proto protoreflect.FileDescriptor
+type SendHeartbeatRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
 
-const file_queue_proto_rawDesc = "" +
+func (x *SendHeartbeatRequest) Reset() {
+	*x = SendHeartbeatRequest{}
+	mi := &file_proto_queue_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SendHeartbeatRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SendHeartbeatRequest) ProtoMessage() {}
+
+func (x *SendHeartbeatRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_queue_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SendHeartbeatRequest.ProtoReflect.Descriptor instead.
+func (*SendHeartbeatRequest) Descriptor() ([]byte, []int) {
+	return file_proto_queue_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *SendHeartbeatRequest) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
+type SendHeartbeatResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SendHeartbeatResponse) Reset() {
+	*x = SendHeartbeatResponse{}
+	mi := &file_proto_queue_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SendHeartbeatResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SendHeartbeatResponse) ProtoMessage() {}
+
+func (x *SendHeartbeatResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_queue_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SendHeartbeatResponse.ProtoReflect.Descriptor instead.
+func (*SendHeartbeatResponse) Descriptor() ([]byte, []int) {
+	return file_proto_queue_proto_rawDescGZIP(), []int{8}
+}
+
+var File_proto_queue_proto protoreflect.FileDescriptor
+
+const file_proto_queue_proto_rawDesc = "" +
 	"\n" +
-	"\vqueue.proto\x12\x05queue\"z\n" +
+	"\x11proto/queue.proto\x12\x05queue\"\x97\x01\n" +
 	"\x03Job\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12(\n" +
 	"\x06status\x18\x03 \x01(\x0e2\x10.queue.JobStatusR\x06status\x12\x1f\n" +
 	"\vretry_count\x18\x04 \x01(\x05R\n" +
-	"retryCount\"\x10\n" +
+	"retryCount\x12\x1b\n" +
+	"\trun_after\x18\x05 \x01(\x03R\brunAfter\"\x10\n" +
 	"\x0ePollJobRequest\"/\n" +
 	"\x0fPollJobResponse\x12\x1c\n" +
 	"\x03job\x18\x01 \x01(\v2\n" +
@@ -410,79 +502,88 @@ const file_queue_proto_rawDesc = "" +
 	"\x0eFailJobRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x11\n" +
-	"\x0fFailJobResponse*@\n" +
+	"\x0fFailJobResponse\"&\n" +
+	"\x14SendHeartbeatRequest\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"\x17\n" +
+	"\x15SendHeartbeatResponse*X\n" +
 	"\tJobStatus\x12\v\n" +
 	"\aPENDING\x10\x00\x12\v\n" +
 	"\aRUNNING\x10\x01\x12\r\n" +
 	"\tCOMPLETED\x10\x02\x12\n" +
 	"\n" +
-	"\x06FAILED\x10\x032\xc4\x01\n" +
+	"\x06FAILED\x10\x03\x12\x16\n" +
+	"\x12PERMANENTLY_FAILED\x10\x042\x90\x02\n" +
 	"\bJobQueue\x128\n" +
 	"\aPollJob\x12\x15.queue.PollJobRequest\x1a\x16.queue.PollJobResponse\x12D\n" +
 	"\vCompleteJob\x12\x19.queue.CompleteJobRequest\x1a\x1a.queue.CompleteJobResponse\x128\n" +
-	"\aFailJob\x12\x15.queue.FailJobRequest\x1a\x16.queue.FailJobResponseB\x11Z\x0fjob-queue/protob\x06proto3"
+	"\aFailJob\x12\x15.queue.FailJobRequest\x1a\x16.queue.FailJobResponse\x12J\n" +
+	"\rSendHeartbeat\x12\x1b.queue.SendHeartbeatRequest\x1a\x1c.queue.SendHeartbeatResponseB\x11Z\x0fjob-queue/protob\x06proto3"
 
 var (
-	file_queue_proto_rawDescOnce sync.Once
-	file_queue_proto_rawDescData []byte
+	file_proto_queue_proto_rawDescOnce sync.Once
+	file_proto_queue_proto_rawDescData []byte
 )
 
-func file_queue_proto_rawDescGZIP() []byte {
-	file_queue_proto_rawDescOnce.Do(func() {
-		file_queue_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_queue_proto_rawDesc), len(file_queue_proto_rawDesc)))
+func file_proto_queue_proto_rawDescGZIP() []byte {
+	file_proto_queue_proto_rawDescOnce.Do(func() {
+		file_proto_queue_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_proto_queue_proto_rawDesc), len(file_proto_queue_proto_rawDesc)))
 	})
-	return file_queue_proto_rawDescData
+	return file_proto_queue_proto_rawDescData
 }
 
-var file_queue_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_queue_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
-var file_queue_proto_goTypes = []any{
-	(JobStatus)(0),              // 0: queue.JobStatus
-	(*Job)(nil),                 // 1: queue.Job
-	(*PollJobRequest)(nil),      // 2: queue.PollJobRequest
-	(*PollJobResponse)(nil),     // 3: queue.PollJobResponse
-	(*CompleteJobRequest)(nil),  // 4: queue.CompleteJobRequest
-	(*CompleteJobResponse)(nil), // 5: queue.CompleteJobResponse
-	(*FailJobRequest)(nil),      // 6: queue.FailJobRequest
-	(*FailJobResponse)(nil),     // 7: queue.FailJobResponse
+var file_proto_queue_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_proto_queue_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_proto_queue_proto_goTypes = []any{
+	(JobStatus)(0),                // 0: queue.JobStatus
+	(*Job)(nil),                   // 1: queue.Job
+	(*PollJobRequest)(nil),        // 2: queue.PollJobRequest
+	(*PollJobResponse)(nil),       // 3: queue.PollJobResponse
+	(*CompleteJobRequest)(nil),    // 4: queue.CompleteJobRequest
+	(*CompleteJobResponse)(nil),   // 5: queue.CompleteJobResponse
+	(*FailJobRequest)(nil),        // 6: queue.FailJobRequest
+	(*FailJobResponse)(nil),       // 7: queue.FailJobResponse
+	(*SendHeartbeatRequest)(nil),  // 8: queue.SendHeartbeatRequest
+	(*SendHeartbeatResponse)(nil), // 9: queue.SendHeartbeatResponse
 }
-var file_queue_proto_depIdxs = []int32{
+var file_proto_queue_proto_depIdxs = []int32{
 	0, // 0: queue.Job.status:type_name -> queue.JobStatus
 	1, // 1: queue.PollJobResponse.job:type_name -> queue.Job
 	2, // 2: queue.JobQueue.PollJob:input_type -> queue.PollJobRequest
 	4, // 3: queue.JobQueue.CompleteJob:input_type -> queue.CompleteJobRequest
 	6, // 4: queue.JobQueue.FailJob:input_type -> queue.FailJobRequest
-	3, // 5: queue.JobQueue.PollJob:output_type -> queue.PollJobResponse
-	5, // 6: queue.JobQueue.CompleteJob:output_type -> queue.CompleteJobResponse
-	7, // 7: queue.JobQueue.FailJob:output_type -> queue.FailJobResponse
-	5, // [5:8] is the sub-list for method output_type
-	2, // [2:5] is the sub-list for method input_type
+	8, // 5: queue.JobQueue.SendHeartbeat:input_type -> queue.SendHeartbeatRequest
+	3, // 6: queue.JobQueue.PollJob:output_type -> queue.PollJobResponse
+	5, // 7: queue.JobQueue.CompleteJob:output_type -> queue.CompleteJobResponse
+	7, // 8: queue.JobQueue.FailJob:output_type -> queue.FailJobResponse
+	9, // 9: queue.JobQueue.SendHeartbeat:output_type -> queue.SendHeartbeatResponse
+	6, // [6:10] is the sub-list for method output_type
+	2, // [2:6] is the sub-list for method input_type
 	2, // [2:2] is the sub-list for extension type_name
 	2, // [2:2] is the sub-list for extension extendee
 	0, // [0:2] is the sub-list for field type_name
 }
 
-func init() { file_queue_proto_init() }
-func file_queue_proto_init() {
-	if File_queue_proto != nil {
+func init() { file_proto_queue_proto_init() }
+func file_proto_queue_proto_init() {
+	if File_proto_queue_proto != nil {
 		return
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
-			RawDescriptor: unsafe.Slice(unsafe.StringData(file_queue_proto_rawDesc), len(file_queue_proto_rawDesc)),
+			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_queue_proto_rawDesc), len(file_proto_queue_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   7,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
-		GoTypes:           file_queue_proto_goTypes,
-		DependencyIndexes: file_queue_proto_depIdxs,
-		EnumInfos:         file_queue_proto_enumTypes,
-		MessageInfos:      file_queue_proto_msgTypes,
+		GoTypes:           file_proto_queue_proto_goTypes,
+		DependencyIndexes: file_proto_queue_proto_depIdxs,
+		EnumInfos:         file_proto_queue_proto_enumTypes,
+		MessageInfos:      file_proto_queue_proto_msgTypes,
 	}.Build()
-	File_queue_proto = out.File
-	file_queue_proto_goTypes = nil
-	file_queue_proto_depIdxs = nil
+	File_proto_queue_proto = out.File
+	file_proto_queue_proto_goTypes = nil
+	file_proto_queue_proto_depIdxs = nil
 }

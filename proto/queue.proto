@@ -5,10 +5,11 @@ package queue;
 option go_package = "job-queue/proto";
 
 enum JobStatus {
-  PENDING   = 0;
-  RUNNING   = 1;
-  COMPLETED = 2;
-  FAILED    = 3;
+  PENDING            = 0;
+  RUNNING            = 1;
+  COMPLETED          = 2;
+  FAILED             = 3;
+  PERMANENTLY_FAILED = 4;
 }
 
 message Job {
@@ -16,6 +17,7 @@ message Job {
   bytes     payload     = 2;
   JobStatus status      = 3;
   int32     retry_count = 4;
+  int64     run_after   = 5;
 }
 
 message PollJobRequest {}
@@ -37,8 +39,15 @@ message FailJobRequest {
 
 message FailJobResponse {}
 
+message SendHeartbeatRequest {
+  string id = 1;
+}
+
+message SendHeartbeatResponse {}
+
 service JobQueue {
-  rpc PollJob     (PollJobRequest)     returns (PollJobResponse);
-  rpc CompleteJob (CompleteJobRequest) returns (CompleteJobResponse);
-  rpc FailJob     (FailJobRequest)     returns (FailJobResponse);
+  rpc PollJob        (PollJobRequest)        returns (PollJobResponse);
+  rpc CompleteJob    (CompleteJobRequest)    returns (CompleteJobResponse);
+  rpc FailJob        (FailJobRequest)        returns (FailJobResponse);
+  rpc SendHeartbeat  (SendHeartbeatRequest)  returns (SendHeartbeatResponse);
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -18,6 +19,12 @@ import (
 const (
 	listenAddr = ":50051"
 	dbPath     = "jobs.db"
+
+	// watchdogInterval is how often the coordinator scans for RUNNING jobs
+	// that have gone quiet, and heartbeatTimeout is how long a job may go
+	// without a heartbeat before it's presumed abandoned by its worker.
+	watchdogInterval = 5 * time.Second
+	heartbeatTimeout = 10 * time.Second
 )
 
 // server implements pb.JobQueueServer, combining the in-memory queue with
@@ -91,6 +98,20 @@ func (s *server) FailJob(_ context.Context, req *pb.FailJobRequest) (*pb.FailJob
 	return &pb.FailJobResponse{}, nil
 }
 
+// SendHeartbeat records that a worker is still actively processing a
+// RUNNING job, resetting its stale-job deadline.
+func (s *server) SendHeartbeat(_ context.Context, req *pb.SendHeartbeatRequest) (*pb.SendHeartbeatResponse, error) {
+	if req.Id == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+
+	if err := s.q.Heartbeat(req.Id); err != nil {
+		return nil, grpcErrFromQueue(err, req.Id)
+	}
+
+	return &pb.SendHeartbeatResponse{}, nil
+}
+
 // grpcErrFromQueue maps domain errors to gRPC status codes.
 func grpcErrFromQueue(err error, id string) error {
 	switch {
@@ -100,6 +121,34 @@ func grpcErrFromQueue(err error, id string) error {
 		return status.Errorf(codes.FailedPrecondition, "job %q is not in RUNNING state", id)
 	default:
 		return status.Errorf(codes.Internal, "queue error: %v", err)
+	}
+}
+
+// watchStaleJobs periodically requeues RUNNING jobs whose worker has stopped
+// sending heartbeats, presuming the worker crashed or lost connectivity.
+// This does not increment retry_count — the job itself never failed.
+func watchStaleJobs(q *queue.Queue, st *store.Store) {
+	ticker := time.NewTicker(watchdogInterval)
+	defer ticker.Stop()
+
+	for range ticker.C {
+		for _, id := range q.StaleRunningJobs(heartbeatTimeout) {
+			if err := q.RequeueStale(id); err != nil {
+				log.Printf("coordinator: WARNING — could not requeue stale job id=%s: %v", id, err)
+				continue
+			}
+
+			job, err := q.Get(id)
+			if err != nil {
+				log.Printf("coordinator: WARNING — could not read requeued job id=%s: %v", id, err)
+				continue
+			}
+			if err := st.UpdateStatus(job); err != nil {
+				log.Printf("coordinator: WARNING — could not persist requeued job id=%s: %v", id, err)
+			}
+
+			log.Printf("coordinator: requeued job id=%s — no heartbeat for %s+", id, heartbeatTimeout)
+		}
 	}
 }
 
@@ -126,6 +175,7 @@ func main() {
 		if job.Status == pb.JobStatus_RUNNING {
 			log.Printf("coordinator: resetting crashed job id=%s to PENDING", job.Id)
 			job.Status = pb.JobStatus_PENDING
+			job.RunAfter = 0 // immediately eligible; any prior backoff no longer applies
 			if err := st.UpdateStatus(job); err != nil {
 				log.Printf("coordinator: WARNING — could not reset id=%s: %v", job.Id, err)
 			}
@@ -149,6 +199,9 @@ func main() {
 			log.Printf("coordinator: enqueued job id=%s payload=%s", job.Id, payload)
 		}
 	}
+
+	// ── Stale-job watchdog ────────────────────────────────────────────────────
+	go watchStaleJobs(q, st)
 
 	// ── gRPC server ───────────────────────────────────────────────────────────
 	lis, err := net.Listen("tcp", listenAddr)

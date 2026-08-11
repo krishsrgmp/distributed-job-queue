@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"math/rand"
 	"time"
@@ -13,17 +14,23 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "job-queue/proto"
+
+	"github.com/google/uuid"
 )
 
 const (
-	coordinatorAddr = "localhost:50051"
-	idleWait        = 2 * time.Second
-	minWorkDuration = 1 * time.Second
-	maxWorkDuration = 3 * time.Second
-	failureRate     = 0.10 // 10 % chance a job fails
+	coordinatorAddr   = "localhost:50051"
+	idleWait          = 2 * time.Second
+	minWorkDuration   = 1 * time.Second
+	maxWorkDuration   = 3 * time.Second
+	failureRate       = 0.10 // 10 % chance a job fails
+	heartbeatInterval = 2 * time.Second
 )
 
 func main() {
+	workerID := uuid.NewString()[:8]
+	log.SetPrefix(fmt.Sprintf("[%s] ", workerID))
+
 	conn, err := grpc.NewClient(
 		coordinatorAddr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
@@ -72,7 +79,12 @@ func poll(client pb.JobQueueClient) (*pb.Job, error) {
 func execute(client pb.JobQueueClient, job *pb.Job) {
 	duration := workDuration()
 	log.Printf("worker: executing job id=%s (simulated work for %s)", job.Id, duration.Round(time.Millisecond))
+
+	stopHeartbeat := make(chan struct{})
+	go sendHeartbeats(client, job.Id, stopHeartbeat)
+
 	time.Sleep(duration)
+	close(stopHeartbeat)
 
 	if rand.Float64() < failureRate {
 		reason := "simulated random failure"
@@ -83,6 +95,27 @@ func execute(client pb.JobQueueClient, job *pb.Job) {
 
 	log.Printf("worker: job id=%s completed successfully", job.Id)
 	completeJob(client, job.Id)
+}
+
+// sendHeartbeats notifies the coordinator that job id is still being worked
+// on, once every heartbeatInterval, until stop is closed.
+func sendHeartbeats(client pb.JobQueueClient, id string, stop <-chan struct{}) {
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, err := client.SendHeartbeat(ctx, &pb.SendHeartbeatRequest{Id: id})
+			cancel()
+			if err != nil {
+				log.Printf("worker: SendHeartbeat error for id=%s: %v", id, err)
+			}
+		}
+	}
 }
 
 // completeJob calls CompleteJob with retry-on-transient-error.

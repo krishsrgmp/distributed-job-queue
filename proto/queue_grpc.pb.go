@@ -2,7 +2,7 @@
 // versions:
 // - protoc-gen-go-grpc v1.6.1
 // - protoc             v5.27.4
-// source: queue.proto
+// source: proto/queue.proto
 
 package proto
 
@@ -19,9 +19,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	JobQueue_PollJob_FullMethodName     = "/queue.JobQueue/PollJob"
-	JobQueue_CompleteJob_FullMethodName = "/queue.JobQueue/CompleteJob"
-	JobQueue_FailJob_FullMethodName     = "/queue.JobQueue/FailJob"
+	JobQueue_PollJob_FullMethodName       = "/queue.JobQueue/PollJob"
+	JobQueue_CompleteJob_FullMethodName   = "/queue.JobQueue/CompleteJob"
+	JobQueue_FailJob_FullMethodName       = "/queue.JobQueue/FailJob"
+	JobQueue_SendHeartbeat_FullMethodName = "/queue.JobQueue/SendHeartbeat"
 )
 
 // JobQueueClient is the client API for JobQueue service.
@@ -31,6 +32,7 @@ type JobQueueClient interface {
 	PollJob(ctx context.Context, in *PollJobRequest, opts ...grpc.CallOption) (*PollJobResponse, error)
 	CompleteJob(ctx context.Context, in *CompleteJobRequest, opts ...grpc.CallOption) (*CompleteJobResponse, error)
 	FailJob(ctx context.Context, in *FailJobRequest, opts ...grpc.CallOption) (*FailJobResponse, error)
+	SendHeartbeat(ctx context.Context, in *SendHeartbeatRequest, opts ...grpc.CallOption) (*SendHeartbeatResponse, error)
 }
 
 type jobQueueClient struct {
@@ -71,6 +73,16 @@ func (c *jobQueueClient) FailJob(ctx context.Context, in *FailJobRequest, opts .
 	return out, nil
 }
 
+func (c *jobQueueClient) SendHeartbeat(ctx context.Context, in *SendHeartbeatRequest, opts ...grpc.CallOption) (*SendHeartbeatResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SendHeartbeatResponse)
+	err := c.cc.Invoke(ctx, JobQueue_SendHeartbeat_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // JobQueueServer is the server API for JobQueue service.
 // All implementations must embed UnimplementedJobQueueServer
 // for forward compatibility.
@@ -78,6 +90,7 @@ type JobQueueServer interface {
 	PollJob(context.Context, *PollJobRequest) (*PollJobResponse, error)
 	CompleteJob(context.Context, *CompleteJobRequest) (*CompleteJobResponse, error)
 	FailJob(context.Context, *FailJobRequest) (*FailJobResponse, error)
+	SendHeartbeat(context.Context, *SendHeartbeatRequest) (*SendHeartbeatResponse, error)
 	mustEmbedUnimplementedJobQueueServer()
 }
 
@@ -96,6 +109,9 @@ func (UnimplementedJobQueueServer) CompleteJob(context.Context, *CompleteJobRequ
 }
 func (UnimplementedJobQueueServer) FailJob(context.Context, *FailJobRequest) (*FailJobResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method FailJob not implemented")
+}
+func (UnimplementedJobQueueServer) SendHeartbeat(context.Context, *SendHeartbeatRequest) (*SendHeartbeatResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SendHeartbeat not implemented")
 }
 func (UnimplementedJobQueueServer) mustEmbedUnimplementedJobQueueServer() {}
 func (UnimplementedJobQueueServer) testEmbeddedByValue()                  {}
@@ -172,6 +188,24 @@ func _JobQueue_FailJob_Handler(srv interface{}, ctx context.Context, dec func(in
 	return interceptor(ctx, in, info, handler)
 }
 
+func _JobQueue_SendHeartbeat_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SendHeartbeatRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(JobQueueServer).SendHeartbeat(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: JobQueue_SendHeartbeat_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(JobQueueServer).SendHeartbeat(ctx, req.(*SendHeartbeatRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // JobQueue_ServiceDesc is the grpc.ServiceDesc for JobQueue service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -191,7 +225,11 @@ var JobQueue_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "FailJob",
 			Handler:    _JobQueue_FailJob_Handler,
 		},
+		{
+			MethodName: "SendHeartbeat",
+			Handler:    _JobQueue_SendHeartbeat_Handler,
+		},
 	},
 	Streams:  []grpc.StreamDesc{},
-	Metadata: "queue.proto",
+	Metadata: "proto/queue.proto",
 }

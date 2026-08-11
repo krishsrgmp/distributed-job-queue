@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     id          TEXT    PRIMARY KEY,
     payload     BLOB    NOT NULL,
     status      INTEGER NOT NULL DEFAULT 0,
-    retry_count INTEGER NOT NULL DEFAULT 0
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    run_after   INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
 `
@@ -53,20 +54,21 @@ func (s *Store) Close() error {
 // ignored (useful when replaying an in-memory queue after a restart).
 func (s *Store) Save(job *pb.Job) error {
 	const q = `
-		INSERT OR IGNORE INTO jobs (id, payload, status, retry_count)
-		VALUES (?, ?, ?, ?)`
+		INSERT OR IGNORE INTO jobs (id, payload, status, retry_count, run_after)
+		VALUES (?, ?, ?, ?, ?)`
 
-	if _, err := s.db.Exec(q, job.Id, job.Payload, int32(job.Status), job.RetryCount); err != nil {
+	if _, err := s.db.Exec(q, job.Id, job.Payload, int32(job.Status), job.RetryCount, job.RunAfter); err != nil {
 		return fmt.Errorf("store: save job %q: %w", job.Id, err)
 	}
 	return nil
 }
 
-// UpdateStatus writes the current status and retry_count for an existing job.
+// UpdateStatus writes the current status, retry_count, and run_after for an
+// existing job.
 func (s *Store) UpdateStatus(job *pb.Job) error {
-	const q = `UPDATE jobs SET status = ?, retry_count = ? WHERE id = ?`
+	const q = `UPDATE jobs SET status = ?, retry_count = ?, run_after = ? WHERE id = ?`
 
-	res, err := s.db.Exec(q, int32(job.Status), job.RetryCount, job.Id)
+	res, err := s.db.Exec(q, int32(job.Status), job.RetryCount, job.RunAfter, job.Id)
 	if err != nil {
 		return fmt.Errorf("store: update job %q: %w", job.Id, err)
 	}
@@ -78,7 +80,7 @@ func (s *Store) UpdateStatus(job *pb.Job) error {
 
 // GetByID fetches a single job. Returns (nil, nil) when not found.
 func (s *Store) GetByID(id string) (*pb.Job, error) {
-	const q = `SELECT id, payload, status, retry_count FROM jobs WHERE id = ?`
+	const q = `SELECT id, payload, status, retry_count, run_after FROM jobs WHERE id = ?`
 
 	row := s.db.QueryRow(q, id)
 	job, err := scanJob(row)
@@ -95,7 +97,7 @@ func (s *Store) GetByID(id string) (*pb.Job, error) {
 // ordered by rowid so the original insertion order is preserved.
 func (s *Store) GetUnfinished() ([]*pb.Job, error) {
 	const q = `
-		SELECT id, payload, status, retry_count
+		SELECT id, payload, status, retry_count, run_after
 		FROM   jobs
 		WHERE  status IN (?, ?)
 		ORDER  BY rowid`
@@ -130,7 +132,7 @@ func scanJob(s scanner) (*pb.Job, error) {
 		j      pb.Job
 		status int32
 	)
-	if err := s.Scan(&j.Id, &j.Payload, &status, &j.RetryCount); err != nil {
+	if err := s.Scan(&j.Id, &j.Payload, &status, &j.RetryCount, &j.RunAfter); err != nil {
 		return nil, err
 	}
 	j.Status = pb.JobStatus(status)
