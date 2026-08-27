@@ -19,6 +19,7 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
+	JobQueue_SubmitJob_FullMethodName     = "/queue.JobQueue/SubmitJob"
 	JobQueue_PollJob_FullMethodName       = "/queue.JobQueue/PollJob"
 	JobQueue_CompleteJob_FullMethodName   = "/queue.JobQueue/CompleteJob"
 	JobQueue_FailJob_FullMethodName       = "/queue.JobQueue/FailJob"
@@ -29,6 +30,7 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type JobQueueClient interface {
+	SubmitJob(ctx context.Context, in *SubmitJobRequest, opts ...grpc.CallOption) (*SubmitJobResponse, error)
 	PollJob(ctx context.Context, in *PollJobRequest, opts ...grpc.CallOption) (*PollJobResponse, error)
 	CompleteJob(ctx context.Context, in *CompleteJobRequest, opts ...grpc.CallOption) (*CompleteJobResponse, error)
 	FailJob(ctx context.Context, in *FailJobRequest, opts ...grpc.CallOption) (*FailJobResponse, error)
@@ -41,6 +43,16 @@ type jobQueueClient struct {
 
 func NewJobQueueClient(cc grpc.ClientConnInterface) JobQueueClient {
 	return &jobQueueClient{cc}
+}
+
+func (c *jobQueueClient) SubmitJob(ctx context.Context, in *SubmitJobRequest, opts ...grpc.CallOption) (*SubmitJobResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SubmitJobResponse)
+	err := c.cc.Invoke(ctx, JobQueue_SubmitJob_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *jobQueueClient) PollJob(ctx context.Context, in *PollJobRequest, opts ...grpc.CallOption) (*PollJobResponse, error) {
@@ -87,6 +99,7 @@ func (c *jobQueueClient) SendHeartbeat(ctx context.Context, in *SendHeartbeatReq
 // All implementations must embed UnimplementedJobQueueServer
 // for forward compatibility.
 type JobQueueServer interface {
+	SubmitJob(context.Context, *SubmitJobRequest) (*SubmitJobResponse, error)
 	PollJob(context.Context, *PollJobRequest) (*PollJobResponse, error)
 	CompleteJob(context.Context, *CompleteJobRequest) (*CompleteJobResponse, error)
 	FailJob(context.Context, *FailJobRequest) (*FailJobResponse, error)
@@ -101,6 +114,9 @@ type JobQueueServer interface {
 // pointer dereference when methods are called.
 type UnimplementedJobQueueServer struct{}
 
+func (UnimplementedJobQueueServer) SubmitJob(context.Context, *SubmitJobRequest) (*SubmitJobResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SubmitJob not implemented")
+}
 func (UnimplementedJobQueueServer) PollJob(context.Context, *PollJobRequest) (*PollJobResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method PollJob not implemented")
 }
@@ -132,6 +148,24 @@ func RegisterJobQueueServer(s grpc.ServiceRegistrar, srv JobQueueServer) {
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&JobQueue_ServiceDesc, srv)
+}
+
+func _JobQueue_SubmitJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SubmitJobRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(JobQueueServer).SubmitJob(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: JobQueue_SubmitJob_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(JobQueueServer).SubmitJob(ctx, req.(*SubmitJobRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _JobQueue_PollJob_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -213,6 +247,10 @@ var JobQueue_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "queue.JobQueue",
 	HandlerType: (*JobQueueServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "SubmitJob",
+			Handler:    _JobQueue_SubmitJob_Handler,
+		},
 		{
 			MethodName: "PollJob",
 			Handler:    _JobQueue_PollJob_Handler,

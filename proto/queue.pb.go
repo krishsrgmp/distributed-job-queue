@@ -152,6 +152,102 @@ func (x *Job) GetRunAfter() int64 {
 	return 0
 }
 
+type SubmitJobRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Payload       []byte                 `protobuf:"bytes,1,opt,name=payload,proto3" json:"payload,omitempty"`
+	RunAfter      int64                  `protobuf:"varint,2,opt,name=run_after,json=runAfter,proto3" json:"run_after,omitempty"` // unix seconds; 0 = eligible immediately
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubmitJobRequest) Reset() {
+	*x = SubmitJobRequest{}
+	mi := &file_proto_queue_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubmitJobRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubmitJobRequest) ProtoMessage() {}
+
+func (x *SubmitJobRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_queue_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubmitJobRequest.ProtoReflect.Descriptor instead.
+func (*SubmitJobRequest) Descriptor() ([]byte, []int) {
+	return file_proto_queue_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *SubmitJobRequest) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+func (x *SubmitJobRequest) GetRunAfter() int64 {
+	if x != nil {
+		return x.RunAfter
+	}
+	return 0
+}
+
+type SubmitJobResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SubmitJobResponse) Reset() {
+	*x = SubmitJobResponse{}
+	mi := &file_proto_queue_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SubmitJobResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SubmitJobResponse) ProtoMessage() {}
+
+func (x *SubmitJobResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_queue_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SubmitJobResponse.ProtoReflect.Descriptor instead.
+func (*SubmitJobResponse) Descriptor() ([]byte, []int) {
+	return file_proto_queue_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *SubmitJobResponse) GetId() string {
+	if x != nil {
+		return x.Id
+	}
+	return ""
+}
+
 type PollJobRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -160,7 +256,7 @@ type PollJobRequest struct {
 
 func (x *PollJobRequest) Reset() {
 	*x = PollJobRequest{}
-	mi := &file_proto_queue_proto_msgTypes[1]
+	mi := &file_proto_queue_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -172,7 +268,7 @@ func (x *PollJobRequest) String() string {
 func (*PollJobRequest) ProtoMessage() {}
 
 func (x *PollJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_queue_proto_msgTypes[1]
+	mi := &file_proto_queue_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -185,7 +281,7 @@ func (x *PollJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PollJobRequest.ProtoReflect.Descriptor instead.
 func (*PollJobRequest) Descriptor() ([]byte, []int) {
-	return file_proto_queue_proto_rawDescGZIP(), []int{1}
+	return file_proto_queue_proto_rawDescGZIP(), []int{3}
 }
 
 type PollJobResponse struct {
@@ -197,7 +293,7 @@ type PollJobResponse struct {
 
 func (x *PollJobResponse) Reset() {
 	*x = PollJobResponse{}
-	mi := &file_proto_queue_proto_msgTypes[2]
+	mi := &file_proto_queue_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -209,7 +305,7 @@ func (x *PollJobResponse) String() string {
 func (*PollJobResponse) ProtoMessage() {}
 
 func (x *PollJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_queue_proto_msgTypes[2]
+	mi := &file_proto_queue_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -222,7 +318,7 @@ func (x *PollJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PollJobResponse.ProtoReflect.Descriptor instead.
 func (*PollJobResponse) Descriptor() ([]byte, []int) {
-	return file_proto_queue_proto_rawDescGZIP(), []int{2}
+	return file_proto_queue_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *PollJobResponse) GetJob() *Job {
@@ -241,7 +337,7 @@ type CompleteJobRequest struct {
 
 func (x *CompleteJobRequest) Reset() {
 	*x = CompleteJobRequest{}
-	mi := &file_proto_queue_proto_msgTypes[3]
+	mi := &file_proto_queue_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -253,7 +349,7 @@ func (x *CompleteJobRequest) String() string {
 func (*CompleteJobRequest) ProtoMessage() {}
 
 func (x *CompleteJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_queue_proto_msgTypes[3]
+	mi := &file_proto_queue_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -266,7 +362,7 @@ func (x *CompleteJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteJobRequest.ProtoReflect.Descriptor instead.
 func (*CompleteJobRequest) Descriptor() ([]byte, []int) {
-	return file_proto_queue_proto_rawDescGZIP(), []int{3}
+	return file_proto_queue_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *CompleteJobRequest) GetId() string {
@@ -284,7 +380,7 @@ type CompleteJobResponse struct {
 
 func (x *CompleteJobResponse) Reset() {
 	*x = CompleteJobResponse{}
-	mi := &file_proto_queue_proto_msgTypes[4]
+	mi := &file_proto_queue_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -296,7 +392,7 @@ func (x *CompleteJobResponse) String() string {
 func (*CompleteJobResponse) ProtoMessage() {}
 
 func (x *CompleteJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_queue_proto_msgTypes[4]
+	mi := &file_proto_queue_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -309,7 +405,7 @@ func (x *CompleteJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CompleteJobResponse.ProtoReflect.Descriptor instead.
 func (*CompleteJobResponse) Descriptor() ([]byte, []int) {
-	return file_proto_queue_proto_rawDescGZIP(), []int{4}
+	return file_proto_queue_proto_rawDescGZIP(), []int{6}
 }
 
 type FailJobRequest struct {
@@ -322,7 +418,7 @@ type FailJobRequest struct {
 
 func (x *FailJobRequest) Reset() {
 	*x = FailJobRequest{}
-	mi := &file_proto_queue_proto_msgTypes[5]
+	mi := &file_proto_queue_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -334,7 +430,7 @@ func (x *FailJobRequest) String() string {
 func (*FailJobRequest) ProtoMessage() {}
 
 func (x *FailJobRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_queue_proto_msgTypes[5]
+	mi := &file_proto_queue_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -347,7 +443,7 @@ func (x *FailJobRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FailJobRequest.ProtoReflect.Descriptor instead.
 func (*FailJobRequest) Descriptor() ([]byte, []int) {
-	return file_proto_queue_proto_rawDescGZIP(), []int{5}
+	return file_proto_queue_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *FailJobRequest) GetId() string {
@@ -372,7 +468,7 @@ type FailJobResponse struct {
 
 func (x *FailJobResponse) Reset() {
 	*x = FailJobResponse{}
-	mi := &file_proto_queue_proto_msgTypes[6]
+	mi := &file_proto_queue_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -384,7 +480,7 @@ func (x *FailJobResponse) String() string {
 func (*FailJobResponse) ProtoMessage() {}
 
 func (x *FailJobResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_queue_proto_msgTypes[6]
+	mi := &file_proto_queue_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -397,7 +493,7 @@ func (x *FailJobResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FailJobResponse.ProtoReflect.Descriptor instead.
 func (*FailJobResponse) Descriptor() ([]byte, []int) {
-	return file_proto_queue_proto_rawDescGZIP(), []int{6}
+	return file_proto_queue_proto_rawDescGZIP(), []int{8}
 }
 
 type SendHeartbeatRequest struct {
@@ -409,7 +505,7 @@ type SendHeartbeatRequest struct {
 
 func (x *SendHeartbeatRequest) Reset() {
 	*x = SendHeartbeatRequest{}
-	mi := &file_proto_queue_proto_msgTypes[7]
+	mi := &file_proto_queue_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -421,7 +517,7 @@ func (x *SendHeartbeatRequest) String() string {
 func (*SendHeartbeatRequest) ProtoMessage() {}
 
 func (x *SendHeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_queue_proto_msgTypes[7]
+	mi := &file_proto_queue_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -434,7 +530,7 @@ func (x *SendHeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendHeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*SendHeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_proto_queue_proto_rawDescGZIP(), []int{7}
+	return file_proto_queue_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *SendHeartbeatRequest) GetId() string {
@@ -452,7 +548,7 @@ type SendHeartbeatResponse struct {
 
 func (x *SendHeartbeatResponse) Reset() {
 	*x = SendHeartbeatResponse{}
-	mi := &file_proto_queue_proto_msgTypes[8]
+	mi := &file_proto_queue_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -464,7 +560,7 @@ func (x *SendHeartbeatResponse) String() string {
 func (*SendHeartbeatResponse) ProtoMessage() {}
 
 func (x *SendHeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_queue_proto_msgTypes[8]
+	mi := &file_proto_queue_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -477,7 +573,7 @@ func (x *SendHeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SendHeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*SendHeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_proto_queue_proto_rawDescGZIP(), []int{8}
+	return file_proto_queue_proto_rawDescGZIP(), []int{10}
 }
 
 var File_proto_queue_proto protoreflect.FileDescriptor
@@ -491,7 +587,12 @@ const file_proto_queue_proto_rawDesc = "" +
 	"\x06status\x18\x03 \x01(\x0e2\x10.queue.JobStatusR\x06status\x12\x1f\n" +
 	"\vretry_count\x18\x04 \x01(\x05R\n" +
 	"retryCount\x12\x1b\n" +
-	"\trun_after\x18\x05 \x01(\x03R\brunAfter\"\x10\n" +
+	"\trun_after\x18\x05 \x01(\x03R\brunAfter\"I\n" +
+	"\x10SubmitJobRequest\x12\x18\n" +
+	"\apayload\x18\x01 \x01(\fR\apayload\x12\x1b\n" +
+	"\trun_after\x18\x02 \x01(\x03R\brunAfter\"#\n" +
+	"\x11SubmitJobResponse\x12\x0e\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\"\x10\n" +
 	"\x0ePollJobRequest\"/\n" +
 	"\x0fPollJobResponse\x12\x1c\n" +
 	"\x03job\x18\x01 \x01(\v2\n" +
@@ -512,8 +613,9 @@ const file_proto_queue_proto_rawDesc = "" +
 	"\tCOMPLETED\x10\x02\x12\n" +
 	"\n" +
 	"\x06FAILED\x10\x03\x12\x16\n" +
-	"\x12PERMANENTLY_FAILED\x10\x042\x90\x02\n" +
-	"\bJobQueue\x128\n" +
+	"\x12PERMANENTLY_FAILED\x10\x042\xd0\x02\n" +
+	"\bJobQueue\x12>\n" +
+	"\tSubmitJob\x12\x17.queue.SubmitJobRequest\x1a\x18.queue.SubmitJobResponse\x128\n" +
 	"\aPollJob\x12\x15.queue.PollJobRequest\x1a\x16.queue.PollJobResponse\x12D\n" +
 	"\vCompleteJob\x12\x19.queue.CompleteJobRequest\x1a\x1a.queue.CompleteJobResponse\x128\n" +
 	"\aFailJob\x12\x15.queue.FailJobRequest\x1a\x16.queue.FailJobResponse\x12J\n" +
@@ -532,35 +634,39 @@ func file_proto_queue_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_queue_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_queue_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_proto_queue_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_proto_queue_proto_goTypes = []any{
 	(JobStatus)(0),                // 0: queue.JobStatus
 	(*Job)(nil),                   // 1: queue.Job
-	(*PollJobRequest)(nil),        // 2: queue.PollJobRequest
-	(*PollJobResponse)(nil),       // 3: queue.PollJobResponse
-	(*CompleteJobRequest)(nil),    // 4: queue.CompleteJobRequest
-	(*CompleteJobResponse)(nil),   // 5: queue.CompleteJobResponse
-	(*FailJobRequest)(nil),        // 6: queue.FailJobRequest
-	(*FailJobResponse)(nil),       // 7: queue.FailJobResponse
-	(*SendHeartbeatRequest)(nil),  // 8: queue.SendHeartbeatRequest
-	(*SendHeartbeatResponse)(nil), // 9: queue.SendHeartbeatResponse
+	(*SubmitJobRequest)(nil),      // 2: queue.SubmitJobRequest
+	(*SubmitJobResponse)(nil),     // 3: queue.SubmitJobResponse
+	(*PollJobRequest)(nil),        // 4: queue.PollJobRequest
+	(*PollJobResponse)(nil),       // 5: queue.PollJobResponse
+	(*CompleteJobRequest)(nil),    // 6: queue.CompleteJobRequest
+	(*CompleteJobResponse)(nil),   // 7: queue.CompleteJobResponse
+	(*FailJobRequest)(nil),        // 8: queue.FailJobRequest
+	(*FailJobResponse)(nil),       // 9: queue.FailJobResponse
+	(*SendHeartbeatRequest)(nil),  // 10: queue.SendHeartbeatRequest
+	(*SendHeartbeatResponse)(nil), // 11: queue.SendHeartbeatResponse
 }
 var file_proto_queue_proto_depIdxs = []int32{
-	0, // 0: queue.Job.status:type_name -> queue.JobStatus
-	1, // 1: queue.PollJobResponse.job:type_name -> queue.Job
-	2, // 2: queue.JobQueue.PollJob:input_type -> queue.PollJobRequest
-	4, // 3: queue.JobQueue.CompleteJob:input_type -> queue.CompleteJobRequest
-	6, // 4: queue.JobQueue.FailJob:input_type -> queue.FailJobRequest
-	8, // 5: queue.JobQueue.SendHeartbeat:input_type -> queue.SendHeartbeatRequest
-	3, // 6: queue.JobQueue.PollJob:output_type -> queue.PollJobResponse
-	5, // 7: queue.JobQueue.CompleteJob:output_type -> queue.CompleteJobResponse
-	7, // 8: queue.JobQueue.FailJob:output_type -> queue.FailJobResponse
-	9, // 9: queue.JobQueue.SendHeartbeat:output_type -> queue.SendHeartbeatResponse
-	6, // [6:10] is the sub-list for method output_type
-	2, // [2:6] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	0,  // 0: queue.Job.status:type_name -> queue.JobStatus
+	1,  // 1: queue.PollJobResponse.job:type_name -> queue.Job
+	2,  // 2: queue.JobQueue.SubmitJob:input_type -> queue.SubmitJobRequest
+	4,  // 3: queue.JobQueue.PollJob:input_type -> queue.PollJobRequest
+	6,  // 4: queue.JobQueue.CompleteJob:input_type -> queue.CompleteJobRequest
+	8,  // 5: queue.JobQueue.FailJob:input_type -> queue.FailJobRequest
+	10, // 6: queue.JobQueue.SendHeartbeat:input_type -> queue.SendHeartbeatRequest
+	3,  // 7: queue.JobQueue.SubmitJob:output_type -> queue.SubmitJobResponse
+	5,  // 8: queue.JobQueue.PollJob:output_type -> queue.PollJobResponse
+	7,  // 9: queue.JobQueue.CompleteJob:output_type -> queue.CompleteJobResponse
+	9,  // 10: queue.JobQueue.FailJob:output_type -> queue.FailJobResponse
+	11, // 11: queue.JobQueue.SendHeartbeat:output_type -> queue.SendHeartbeatResponse
+	7,  // [7:12] is the sub-list for method output_type
+	2,  // [2:7] is the sub-list for method input_type
+	2,  // [2:2] is the sub-list for extension type_name
+	2,  // [2:2] is the sub-list for extension extendee
+	0,  // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_proto_queue_proto_init() }
@@ -574,7 +680,7 @@ func file_proto_queue_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_queue_proto_rawDesc), len(file_proto_queue_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   9,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

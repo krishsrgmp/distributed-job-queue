@@ -20,6 +20,15 @@ message Job {
   int64     run_after   = 5;
 }
 
+message SubmitJobRequest {
+  bytes payload   = 1;
+  int64 run_after = 2; // unix seconds; 0 = eligible immediately
+}
+
+message SubmitJobResponse {
+  string id = 1;
+}
+
 message PollJobRequest {}
 
 message PollJobResponse {
@@ -46,6 +55,7 @@ message SendHeartbeatRequest {
 message SendHeartbeatResponse {}
 
 service JobQueue {
+  rpc SubmitJob      (SubmitJobRequest)      returns (SubmitJobResponse);
   rpc PollJob        (PollJobRequest)        returns (PollJobResponse);
   rpc CompleteJob    (CompleteJobRequest)    returns (CompleteJobResponse);
   rpc FailJob        (FailJobRequest)        returns (FailJobResponse);

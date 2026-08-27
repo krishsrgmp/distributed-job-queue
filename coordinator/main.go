@@ -11,9 +11,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	pb "job-queue/proto"
 	"job-queue/internal/queue"
 	"job-queue/internal/store"
+	pb "job-queue/proto"
 )
 
 const (
@@ -33,6 +33,35 @@ type server struct {
 	pb.UnimplementedJobQueueServer
 	q *queue.Queue
 	s *store.Store
+}
+
+// SubmitJob enqueues a new PENDING job and persists it, returning the
+// generated id. run_after is a unix timestamp in seconds; 0 (or any value in
+// the past) makes the job immediately eligible for Poll.
+func (s *server) SubmitJob(_ context.Context, req *pb.SubmitJobRequest) (*pb.SubmitJobResponse, error) {
+	if len(req.Payload) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "payload is required")
+	}
+
+	var (
+		job *pb.Job
+		err error
+	)
+	if req.RunAfter > 0 {
+		job, err = s.q.EnqueueDelayed(req.Payload, req.RunAfter)
+	} else {
+		job, err = s.q.Enqueue(req.Payload)
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "enqueue failed: %v", err)
+	}
+
+	if err := s.s.Save(job); err != nil {
+		return nil, status.Errorf(codes.Internal, "persist failed: %v", err)
+	}
+
+	log.Printf("coordinator: submitted job id=%s payload=%q run_after=%d", job.Id, job.Payload, job.RunAfter)
+	return &pb.SubmitJobResponse{Id: job.Id}, nil
 }
 
 // PollJob transitions the next pending job to RUNNING, persists the change,
