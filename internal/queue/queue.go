@@ -9,6 +9,7 @@ import (
 	pb "job-queue/proto"
 
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -140,7 +141,7 @@ func (q *Queue) Complete(id string) error {
 	return nil
 }
 
-// Get returns a shallow copy of the job for reading, or ErrJobNotFound.
+// Get returns a deep copy of the job for reading, or ErrJobNotFound.
 func (q *Queue) Get(id string) (*pb.Job, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -149,9 +150,10 @@ func (q *Queue) Get(id string) (*pb.Job, error) {
 	if !ok {
 		return nil, ErrJobNotFound
 	}
-	// Return a copy so callers cannot mutate internal state.
-	cp := *job
-	return &cp, nil
+	// Clone so callers cannot mutate internal state. proto.Clone is used
+	// rather than a raw struct copy because pb.Job carries internal
+	// protobuf state that must not be copied by value.
+	return proto.Clone(job).(*pb.Job), nil
 }
 
 // Fail marks a RUNNING job as failed and applies exponential backoff.
