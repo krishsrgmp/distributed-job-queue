@@ -96,7 +96,11 @@ func (s *server) CompleteJob(_ context.Context, req *pb.CompleteJobRequest) (*pb
 
 	job := &pb.Job{Id: req.Id, Status: pb.JobStatus_COMPLETED}
 	if err := s.s.UpdateStatus(job); err != nil {
-		log.Printf("coordinator: WARNING — could not persist COMPLETED status for id=%s: %v", req.Id, err)
+		// The job is COMPLETED in memory but the durable record still says
+		// RUNNING. Report failure rather than let the worker believe the
+		// completion was recorded; the job will be recovered on restart.
+		log.Printf("coordinator: ERROR — could not persist COMPLETED status for id=%s: %v", req.Id, err)
+		return nil, status.Errorf(codes.Internal, "could not persist completion for job %q: %v", req.Id, err)
 	}
 
 	log.Printf("coordinator: completed job id=%s", req.Id)
@@ -120,7 +124,11 @@ func (s *server) FailJob(_ context.Context, req *pb.FailJobRequest) (*pb.FailJob
 		updated = &pb.Job{Id: req.Id, Status: pb.JobStatus_FAILED}
 	}
 	if err := s.s.UpdateStatus(updated); err != nil {
-		log.Printf("coordinator: WARNING — could not persist FAILED status for id=%s: %v", req.Id, err)
+		// In-memory state has advanced (retry_count incremented, status set)
+		// but the durable record has not. Report failure rather than claim
+		// the outcome was recorded.
+		log.Printf("coordinator: ERROR — could not persist FAILED status for id=%s: %v", req.Id, err)
+		return nil, status.Errorf(codes.Internal, "could not persist failure for job %q: %v", req.Id, err)
 	}
 
 	log.Printf("coordinator: failed job id=%s reason=%q", req.Id, req.Reason)

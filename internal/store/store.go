@@ -29,13 +29,18 @@ type Store struct {
 
 // Open opens (or creates) the SQLite database at path and applies the schema.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	// busy_timeout makes SQLite wait (up to 5s) for a competing writer to
+	// release its lock instead of failing the call immediately with
+	// SQLITE_BUSY. Multiple goroutines (workers completing/failing jobs, the
+	// heartbeat watchdog) write concurrently and SQLite allows only one
+	// writer at a time.
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", path)
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %q: %w", path, err)
 	}
 
-	// SQLite allows only one writer at a time; a single connection avoids
-	// "database is locked" errors under concurrent gRPC calls.
+	// A single connection further serialises writers on our side.
 	db.SetMaxOpenConns(1)
 
 	if _, err := db.Exec(schema); err != nil {
