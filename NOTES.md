@@ -1,0 +1,5 @@
+Baseline (500 jobs, 4 workers, single coordinator, post SQLITE_BUSY fix): 500/500 completed, throughput ≈ 1.8 jobs/sec, p50 ≈ 137s, p95 ≈ 262s, p99 ≈ 273s, min/max 2.6s/285s. Zero persistence errors. This is the real "before HA" number.
+
+Confirmed bug: CompleteJob can lose the race for SQLite's single write connection under concurrent load and fail with SQLITE_BUSY; the coordinator only logs a warning and still tells the worker "success," leaving that job's DB status stuck at RUNNING forever. 1/500 jobs affected in this run. Root cause: SQLite's single-writer model under real concurrency — a strong candidate to revisit when deciding HA's persistence layer.
+
+Secondary, unconfirmed observation worth a one-liner: heartbeat-based job rescue never increments retry_count, so in principle a job that reliably crashes any worker that touches it could loop indefinitely — not what caused today's stuck job, but worth checking for during chaos testing later.
