@@ -22,6 +22,11 @@ CREATE TABLE IF NOT EXISTS jobs (
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
 `
 
+// maxOpenConns bounds the connection pool. WAL mode allows one writer
+// alongside many readers; this leaves headroom for concurrent readers without
+// letting the pool grow unbounded.
+const maxOpenConns = 8
+
 // Store is a thin SQLite-backed repository for Job records.
 type Store struct {
 	db *sql.DB
@@ -31,17 +36,26 @@ type Store struct {
 func Open(path string) (*Store, error) {
 	// busy_timeout makes SQLite wait (up to 5s) for a competing writer to
 	// release its lock instead of failing the call immediately with
-	// SQLITE_BUSY. Multiple goroutines (workers completing/failing jobs, the
-	// heartbeat watchdog) write concurrently and SQLite allows only one
-	// writer at a time.
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", path)
+	// SQLITE_BUSY.
+	//
+	// WAL lets readers proceed concurrently with the writer, which matters
+	// because writes now come from a single serialised path (the Raft FSM
+	// applying entries) while readers — the load-test's read-only handle,
+	// operator queries — hit the same file. synchronous=NORMAL is safe under
+	// WAL for our durability model: the Raft log, not this file, is the
+	// source of truth, so a lost tail here is recovered by replay.
+	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)"+
+		"&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)", path)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %q: %w", path, err)
 	}
 
-	// A single connection further serialises writers on our side.
-	db.SetMaxOpenConns(1)
+	// Raised from 1 now that WAL allows concurrent readers. Writes are still
+	// effectively serial (SQLite permits one writer, and the FSM applies
+	// entries one at a time), so this buys read concurrency, not write
+	// throughput — the per-node ceiling remains SQLite's write speed.
+	db.SetMaxOpenConns(maxOpenConns)
 
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("store: apply schema: %w", err)
@@ -79,6 +93,45 @@ func (s *Store) UpdateStatus(job *pb.Job) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("store: update job %q: not found", job.Id)
+	}
+	return nil
+}
+
+// ReplaceAll atomically replaces the entire jobs table with the supplied set.
+//
+// This exists for FSM.Restore. When a node restores a Raft snapshot its
+// in-memory state jumps to a different point in history, and the database must
+// jump with it — otherwise the file would describe a state the node was never
+// in. Doing it in one transaction means a crash mid-restore leaves the old
+// contents intact rather than a half-written table.
+func (s *Store) ReplaceAll(jobs []*pb.Job) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: replace all: begin: %w", err)
+	}
+	defer tx.Rollback() // no-op once committed
+
+	if _, err := tx.Exec(`DELETE FROM jobs`); err != nil {
+		return fmt.Errorf("store: replace all: clear: %w", err)
+	}
+
+	const q = `
+		INSERT INTO jobs (id, payload, status, retry_count, run_after)
+		VALUES (?, ?, ?, ?, ?)`
+	stmt, err := tx.Prepare(q)
+	if err != nil {
+		return fmt.Errorf("store: replace all: prepare: %w", err)
+	}
+	defer stmt.Close()
+
+	for _, job := range jobs {
+		if _, err := stmt.Exec(job.Id, job.Payload, int32(job.Status), job.RetryCount, job.RunAfter); err != nil {
+			return fmt.Errorf("store: replace all: insert %q: %w", job.Id, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: replace all: commit: %w", err)
 	}
 	return nil
 }
