@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package queue;
+
+option go_package = "job-queue/proto";
+
+import "proto/queue.proto";
+
+// This file describes the coordinator's internal Raft replication format. None
+// of it is exposed to workers — it is the payload of a Raft log entry and the
+// contents of a snapshot. See proto/queue.proto for the worker-facing service.
+
+enum CommandType {
+  CMD_UNSPECIFIED   = 0;
+  CMD_SUBMIT        = 1;
+  CMD_POLL          = 2;
+  CMD_COMPLETE      = 3;
+  CMD_FAIL          = 4;
+  CMD_REQUEUE_STALE = 5;
+}
+
+// Command is one entry in the Raft log.
+//
+// Every field that a naive implementation would derive at apply time — the
+// generated job id, the current time — is instead resolved by the leader and
+// carried here. Replicas must not consult their own clock or id generator while
+// applying, or they would diverge from each other on the same log index.
+message Command {
+  CommandType type = 1;
+
+  // now_unix is the leader's clock at propose time, in unix seconds. It decides
+  // delayed-job eligibility (CMD_POLL) and backoff deadlines (CMD_FAIL,
+  // CMD_REQUEUE_STALE). Set on every command.
+  int64 now_unix = 2;
+
+  // id is the leader-generated UUID for CMD_SUBMIT, and the target job id for
+  // CMD_COMPLETE and CMD_FAIL. Unused by CMD_POLL and CMD_REQUEUE_STALE.
+  string id = 3;
+
+  // CMD_SUBMIT only.
+  bytes payload   = 4;
+  int64 run_after = 5;
+
+  // CMD_FAIL only.
+  string reason = 6;
+
+  // CMD_REQUEUE_STALE only: the batch of job ids the leader found stale in one
+  // watchdog tick. The stale set is chosen from the leader's local heartbeat
+  // map, which is not replicated, so the decision travels as an explicit list
+  // rather than being recomputed per node.
+  repeated string ids = 7;
+}
+
+// QueueSnapshot is the full replicated state of the queue, written by
+// FSM.Snapshot and read by FSM.Restore. Heartbeats are deliberately absent:
+// they are leader-local liveness state, rebuilt on promotion rather than
+// replicated.
+message QueueSnapshot {
+  // Sorted by id so that two replicas holding identical state serialise to
+  // identical bytes.
+  repeated Job jobs = 1;
+
+  // The FIFO scan order Poll walks. Order is real state, not a derived view,
+  // so it is snapshotted verbatim.
+  repeated string order = 2;
+}
