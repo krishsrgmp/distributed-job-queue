@@ -1,10 +1,11 @@
 // Command loadtest is a baseline load-testing client for the job queue.
 //
-// It submits a batch of jobs to a running coordinator via the SubmitJob RPC,
-// then watches jobs.db (read-only) until every submitted job reaches a terminal
-// status, and reports wall-clock time, throughput, and latency percentiles.
+// It submits a batch of jobs through the coordinator cluster, then watches the
+// nodes' SQLite mirrors (read-only) until every submitted job reaches a
+// terminal status, and reports wall-clock time, throughput, and latency
+// percentiles.
 //
-// It does NOT start the coordinator or workers — bring those up first, e.g.:
+// It does NOT start the coordinators or workers — bring those up first, e.g.:
 //
 //	./start-system.sh 4
 //
@@ -19,25 +20,35 @@ import (
 	"log"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	_ "modernc.org/sqlite" // register "sqlite" driver
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-
+	"job-queue/internal/client"
 	pb "job-queue/proto"
+)
+
+// defaultCoordinators / defaultDBs mirror start-system.sh's 3-node topology, so
+// this tool works with no flags against a cluster brought up the normal way.
+const (
+	defaultCoordinators = "127.0.0.1:50051,127.0.0.1:50052,127.0.0.1:50053"
+	defaultDBs          = "data/node1/jobs.db,data/node2/jobs.db,data/node3/jobs.db"
 )
 
 func main() {
 	var (
-		numJobs    = flag.Int("jobs", 500, "number of jobs to submit")
-		addr       = flag.String("addr", "localhost:50051", "coordinator gRPC address")
-		dbPath     = flag.String("db", "jobs.db", "path to the coordinator's SQLite database (read-only)")
+		numJobs      = flag.Int("jobs", 500, "number of jobs to submit")
+		coordinators = flag.String("coordinators", defaultCoordinators,
+			"comma-separated coordinator gRPC addresses; any one is enough to find the leader")
+		dbPaths = flag.String("db", defaultDBs,
+			"comma-separated SQLite files to watch (read-only) for completions — one per node. "+
+				"A single path also works. Watching every node, not just the leader, means the tool "+
+				"keeps reading correct state through a failover instead of stalling on a node that died.")
 		timeout    = flag.Duration("timeout", 60*time.Second, "give up waiting for completion after this long")
 		submitConc = flag.Int("submit-concurrency", 32, "max concurrent SubmitJob RPCs")
-		pollEvery  = flag.Duration("poll-interval", 200*time.Millisecond, "how often to scan the database for completions")
+		pollEvery  = flag.Duration("poll-interval", 200*time.Millisecond, "how often to scan the databases for completions")
 	)
 	flag.Parse()
 
@@ -45,27 +56,22 @@ func main() {
 		log.Fatalf("loadtest: --jobs must be > 0")
 	}
 
-	// ── Connect to the coordinator ───────────────────────────────────────────
-	conn, err := grpc.NewClient(*addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// ── Connect to the cluster ────────────────────────────────────────────────
+	// client.Client follows NotLeader redirects on its own, so submissions
+	// succeed whichever node they happen to land on first, and survive a
+	// leader change mid-run.
+	addrs := splitCSV(*coordinators)
+	c, err := client.New(addrs)
 	if err != nil {
-		log.Fatalf("loadtest: dial coordinator at %s: %v", *addr, err)
+		log.Fatalf("loadtest: %v", err)
 	}
-	defer conn.Close()
-	client := pb.NewJobQueueClient(conn)
+	defer c.Close()
 
-	// ── Open jobs.db read-only ───────────────────────────────────────────────
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)", *dbPath)
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		log.Fatalf("loadtest: open %s: %v", *dbPath, err)
-	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	if err := db.Ping(); err != nil {
-		log.Fatalf("loadtest: cannot read %s: %v", *dbPath, err)
-	}
+	// ── Open every node's database read-only ─────────────────────────────────
+	dbs := openDBs(*dbPaths)
+	defer closeDBs(dbs)
 
-	log.Printf("loadtest: submitting %d jobs to %s ...", *numJobs, *addr)
+	log.Printf("loadtest: submitting %d jobs via %s ...", *numJobs, strings.Join(addrs, ", "))
 
 	// ── Submit phase ─────────────────────────────────────────────────────────
 	var (
@@ -87,8 +93,16 @@ func main() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
-			resp, err := client.SubmitJob(ctx, &pb.SubmitJobRequest{
-				Payload: []byte(fmt.Sprintf("loadtest-job-%d", i)),
+			var id string
+			err := c.Call(ctx, "SubmitJob", func(ctx context.Context, cl pb.JobQueueClient) error {
+				resp, err := cl.SubmitJob(ctx, &pb.SubmitJobRequest{
+					Payload: []byte(fmt.Sprintf("loadtest-job-%d", i)),
+				})
+				if err != nil {
+					return err
+				}
+				id = resp.Id
+				return nil
 			})
 			now := time.Now()
 			if err != nil {
@@ -99,7 +113,7 @@ func main() {
 				return
 			}
 			mu.Lock()
-			submitted[resp.Id] = now
+			submitted[id] = now
 			mu.Unlock()
 		}(i)
 	}
@@ -128,10 +142,7 @@ func main() {
 		<-ticker.C
 
 		now := time.Now()
-		newlyDone, err := scanTerminal(db, submitted, completed, now)
-		if err != nil {
-			log.Printf("loadtest: db scan error (continuing): %v", err)
-		}
+		newlyDone := scanTerminalAll(dbs, submitted, completed, now)
 		if newlyDone > 0 {
 			log.Printf("loadtest: %d/%d done", len(completed), len(submitted))
 		}
@@ -192,9 +203,70 @@ func main() {
 	}
 }
 
-// scanTerminal queries jobs.db for every job currently in a terminal status
-// and records a completion timestamp (now) for any submitted job we haven't
-// already marked done. Returns the count of newly-completed jobs.
+// openDBs opens every comma-separated path read-only. A path that cannot even
+// be pinged yet (its coordinator hasn't started, or hasn't written the file)
+// is kept in the list rather than dropped — sql.DB connects lazily, so it may
+// start working on a later query once that node comes up. The whole run only
+// fails if not a single database is reachable.
+func openDBs(spec string) []*sql.DB {
+	paths := splitCSV(spec)
+	if len(paths) == 0 {
+		log.Fatalf("loadtest: --db is empty")
+	}
+
+	dbs := make([]*sql.DB, 0, len(paths))
+	reachable := 0
+	for _, path := range paths {
+		dsn := fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)", path)
+		db, err := sql.Open("sqlite", dsn)
+		if err != nil {
+			log.Fatalf("loadtest: open %s: %v", path, err)
+		}
+		db.SetMaxOpenConns(1)
+		if err := db.Ping(); err != nil {
+			log.Printf("loadtest: WARNING — %s is not reachable yet (%v); will keep retrying", path, err)
+		} else {
+			reachable++
+		}
+		dbs = append(dbs, db)
+	}
+	if reachable == 0 {
+		log.Fatalf("loadtest: none of %d database(s) are reachable — is the cluster running?", len(paths))
+	}
+	return dbs
+}
+
+func closeDBs(dbs []*sql.DB) {
+	for _, db := range dbs {
+		db.Close()
+	}
+}
+
+// scanTerminalAll scans every node's database and merges the results.
+//
+// Watching only one node's file breaks the moment that node stops being the
+// leader — or dies outright, which is exactly what the failover test does to
+// it. A dead node's file simply stops changing; it never reports a job as done
+// that isn't, so unioning across every node's file is always safe and, so long
+// as at least one node is alive and applying, always current.
+func scanTerminalAll(dbs []*sql.DB, submitted, completed map[string]time.Time, now time.Time) int {
+	n := 0
+	for _, db := range dbs {
+		got, err := scanTerminal(db, submitted, completed, now)
+		if err != nil {
+			// Expected while a node is down or still starting; other nodes
+			// cover for it. Not logged per-tick to avoid drowning the output
+			// for the whole time one node is deliberately offline.
+			continue
+		}
+		n += got
+	}
+	return n
+}
+
+// scanTerminal queries one database for every job currently in a terminal
+// status and records a completion timestamp (now) for any submitted job we
+// haven't already marked done. Returns the count of newly-completed jobs.
 func scanTerminal(db *sql.DB, submitted, completed map[string]time.Time, now time.Time) (int, error) {
 	const q = `SELECT id FROM jobs WHERE status IN (?, ?, ?)`
 	rows, err := db.Query(q,
@@ -223,6 +295,18 @@ func scanTerminal(db *sql.DB, submitted, completed map[string]time.Time, now tim
 		n++
 	}
 	return n, rows.Err()
+}
+
+// splitCSV splits a comma-separated flag value, trimming whitespace and
+// dropping empty entries.
+func splitCSV(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 // percentile returns the p-th percentile (p in (0,1]) of a sorted slice using
