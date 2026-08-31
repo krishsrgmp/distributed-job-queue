@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -55,6 +56,66 @@ type server struct {
 	pb.UnimplementedJobQueueServer
 	node *cluster.Node
 	q    *queue.Queue
+
+	// grpcAddrs translates a Raft identity into the address a worker should
+	// dial. Raft only knows about Raft addresses, which are useless to a
+	// worker, so redirects are built from this static map of the peer list.
+	grpcAddrs map[raft.ServerID]string
+}
+
+// leaderHint reports the current leader's Raft id and the gRPC address workers
+// should use. Both are empty while an election is in progress.
+func (s *server) leaderHint() (string, string) {
+	_, id := s.node.Raft.LeaderWithID()
+	if id == "" {
+		return "", ""
+	}
+	addr, ok := s.grpcAddrs[id]
+	if !ok {
+		// Only reachable if the cluster contains a node absent from our peer
+		// list, which the static configuration should make impossible.
+		log.Printf("coordinator: WARNING — leader %q is not in the peer list; cannot redirect", id)
+	}
+	return string(id), addr
+}
+
+// notLeaderErr builds the redirect returned to a worker that reached the wrong
+// coordinator. The leader's address rides along as a NotLeader detail so the
+// worker can retry against the right node instead of merely backing off.
+func (s *server) notLeaderErr() error {
+	id, addr := s.leaderHint()
+
+	msg := "not leader"
+	if addr != "" {
+		msg = fmt.Sprintf("not leader; current leader is %s at %s", id, addr)
+	} else {
+		msg = "not leader; no leader elected yet, retry shortly"
+	}
+
+	st := status.New(codes.FailedPrecondition, msg)
+	detailed, err := st.WithDetails(&pb.NotLeader{LeaderId: id, LeaderAddr: addr})
+	if err != nil {
+		// Attaching details can only fail on a marshalling problem; the plain
+		// status still tells the worker not to treat this as a hard failure.
+		log.Printf("coordinator: WARNING — could not attach NotLeader detail: %v", err)
+		return st.Err()
+	}
+	return detailed.Err()
+}
+
+// leaderInterceptor rejects worker RPCs on any node that is not the leader.
+//
+// One interceptor rather than the same check pasted into five handlers. It is
+// necessary but not sufficient: leadership can be lost between this check and
+// the raft.Apply that follows, so the handlers also map raft.ErrNotLeader to
+// the same redirect (see raftErr).
+func leaderInterceptor(s *server) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if !s.node.IsLeader() {
+			return nil, s.notLeaderErr()
+		}
+		return handler(ctx, req)
+	}
 }
 
 // apply proposes a command and waits for it to be committed and applied.
@@ -66,7 +127,7 @@ type server struct {
 func (s *server) apply(data []byte, id string) (any, error) {
 	future := s.node.Raft.Apply(data, applyTimeout)
 	if err := future.Error(); err != nil {
-		return nil, grpcErrFromRaft(err)
+		return nil, s.raftErr(err)
 	}
 	if err, ok := future.Response().(error); ok {
 		return nil, grpcErrFromQueue(err, id)
@@ -173,7 +234,7 @@ func (s *server) SendHeartbeat(_ context.Context, req *pb.SendHeartbeatRequest) 
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
 	if !s.node.IsLeader() {
-		return nil, grpcErrFromRaft(raft.ErrNotLeader)
+		return nil, s.notLeaderErr()
 	}
 
 	if err := s.q.Heartbeat(req.Id); err != nil {
@@ -196,17 +257,17 @@ func grpcErrFromQueue(err error, id string) error {
 	}
 }
 
-// grpcErrFromRaft maps replication failures to gRPC status codes.
+// raftErr maps replication failures to gRPC status codes.
 //
-// Stage 4 replaces the not-leader case with a NotLeader error detail carrying
-// the current leader's address, so workers can redirect themselves instead of
-// just backing off.
-func grpcErrFromRaft(err error) error {
+// The not-leader cases return the same NotLeader redirect the interceptor does.
+// They are reachable despite that check because leadership can be lost in the
+// window between it and the command being committed.
+func (s *server) raftErr(err error) error {
 	switch {
 	case errors.Is(err, raft.ErrNotLeader),
 		errors.Is(err, raft.ErrLeadershipLost),
 		errors.Is(err, raft.ErrLeadershipTransferInProgress):
-		return status.Error(codes.FailedPrecondition, "not leader")
+		return s.notLeaderErr()
 	case errors.Is(err, raft.ErrRaftShutdown):
 		return status.Error(codes.Unavailable, "coordinator is shutting down")
 	case errors.Is(err, raft.ErrEnqueueTimeout):
@@ -348,7 +409,7 @@ func main() {
 		log.Fatalf("coordinator: %v", err)
 	}
 
-	srv := &server{node: node, q: q}
+	srv := &server{node: node, q: q, grpcAddrs: cluster.GRPCAddrs(peers)}
 
 	stop := make(chan struct{})
 	go srv.watchLeadership(stop)
@@ -362,7 +423,7 @@ func main() {
 		log.Fatalf("coordinator: listen on %s: %v", self.GRPCAddr, err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpc.UnaryInterceptor(leaderInterceptor(srv)))
 	pb.RegisterJobQueueServer(grpcServer, srv)
 
 	serveErr := make(chan error, 1)

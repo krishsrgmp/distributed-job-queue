@@ -54,6 +54,25 @@ message SendHeartbeatRequest {
 
 message SendHeartbeatResponse {}
 
+// NotLeader is attached as an error detail (via status.WithDetails) to a
+// FailedPrecondition returned by a coordinator that is not the current leader.
+//
+// It travels as a detail rather than as a field on each response so that
+// adding leader redirection costs one message instead of changing all five
+// existing response types.
+message NotLeader {
+  // leader_id is the Raft id of the current leader, for logging.
+  string leader_id = 1;
+
+  // leader_addr is the gRPC address to retry against — not the leader's Raft
+  // address, which speaks a different protocol.
+  //
+  // Empty means no leader is known right now, i.e. an election is in progress.
+  // That is a "come back shortly", not a failure: back off and retry rather
+  // than giving up on the job.
+  string leader_addr = 2;
+}
+
 service JobQueue {
   rpc SubmitJob      (SubmitJobRequest)      returns (SubmitJobResponse);
   rpc PollJob        (PollJobRequest)        returns (PollJobResponse);

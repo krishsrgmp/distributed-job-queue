@@ -1,50 +1,63 @@
+// Command worker polls the coordinator cluster for jobs and runs them.
+//
+// It is pointed at all three coordinators rather than one: only the leader
+// accepts requests, and which node that is changes over the cluster's life.
+// internal/client handles following the leader; the logic here is unchanged
+// from the single-coordinator version apart from going through that handle.
 package main
 
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"math/rand"
+	"strings"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"job-queue/internal/client"
 	pb "job-queue/proto"
 
 	"github.com/google/uuid"
 )
 
 const (
-	coordinatorAddr   = "localhost:50051"
 	idleWait          = 2 * time.Second
 	minWorkDuration   = 1 * time.Second
 	maxWorkDuration   = 3 * time.Second
 	failureRate       = 0.10 // 10 % chance a job fails
 	heartbeatInterval = 2 * time.Second
+
+	// completionTimeout bounds how long the worker keeps trying to report an
+	// outcome. Generous on purpose: giving up means the job is orphaned until
+	// the watchdog reclaims it and someone repeats the work.
+	completionTimeout = 30 * time.Second
 )
 
+var errQueueEmpty = errors.New("queue empty")
+
 func main() {
+	coordinators := flag.String("coordinators", "127.0.0.1:50051,127.0.0.1:50052,127.0.0.1:50053",
+		"comma-separated coordinator gRPC addresses; any one is enough to find the leader")
+	flag.Parse()
+
 	workerID := uuid.NewString()[:8]
 	log.SetPrefix(fmt.Sprintf("[%s] ", workerID))
 
-	conn, err := grpc.NewClient(
-		coordinatorAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
+	addrs := splitAddrs(*coordinators)
+	c, err := client.New(addrs)
 	if err != nil {
-		log.Fatalf("worker: could not connect to coordinator at %s: %v", coordinatorAddr, err)
+		log.Fatalf("worker: %v", err)
 	}
-	defer conn.Close()
-
-	client := pb.NewJobQueueClient(conn)
-	log.Printf("worker: connected to coordinator at %s", coordinatorAddr)
+	defer c.Close()
+	log.Printf("worker: coordinators %s", strings.Join(addrs, ", "))
 
 	for {
-		job, err := poll(client)
+		job, err := poll(c)
 		if err != nil {
 			// No work available — back off and retry.
 			log.Printf("worker: no job available, waiting %s", idleWait)
@@ -52,36 +65,50 @@ func main() {
 			continue
 		}
 
-		execute(client, job)
+		execute(c, job)
 	}
 }
 
-// poll calls PollJob once and returns the job or an error when none is available.
-func poll(client pb.JobQueueClient) (*pb.Job, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+func splitAddrs(spec string) []string {
+	var addrs []string
+	for _, a := range strings.Split(spec, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			addrs = append(addrs, a)
+		}
+	}
+	return addrs
+}
 
-	resp, err := client.PollJob(ctx, &pb.PollJobRequest{})
+// poll asks the leader for a job, returning errQueueEmpty when there is none.
+func poll(c *client.Client) (*pb.Job, error) {
+	var job *pb.Job
+	err := c.Call(context.Background(), "PollJob", func(ctx context.Context, cl pb.JobQueueClient) error {
+		resp, err := cl.PollJob(ctx, &pb.PollJobRequest{})
+		if err != nil {
+			return err
+		}
+		job = resp.Job
+		return nil
+	})
 	if err != nil {
 		if isNotFound(err) {
-			return nil, errors.New("queue empty")
+			return nil, errQueueEmpty
 		}
 		log.Printf("worker: PollJob error: %v", err)
 		return nil, err
 	}
 
-	log.Printf("worker: received job id=%s payload=%q retries=%d",
-		resp.Job.Id, resp.Job.Payload, resp.Job.RetryCount)
-	return resp.Job, nil
+	log.Printf("worker: received job id=%s payload=%q retries=%d", job.Id, job.Payload, job.RetryCount)
+	return job, nil
 }
 
-// execute simulates running a job, then calls CompleteJob or FailJob.
-func execute(client pb.JobQueueClient, job *pb.Job) {
+// execute simulates running a job, then reports the outcome.
+func execute(c *client.Client, job *pb.Job) {
 	duration := workDuration()
 	log.Printf("worker: executing job id=%s (simulated work for %s)", job.Id, duration.Round(time.Millisecond))
 
 	stopHeartbeat := make(chan struct{})
-	go sendHeartbeats(client, job.Id, stopHeartbeat)
+	go sendHeartbeats(c, job.Id, stopHeartbeat)
 
 	time.Sleep(duration)
 	close(stopHeartbeat)
@@ -89,17 +116,20 @@ func execute(client pb.JobQueueClient, job *pb.Job) {
 	if rand.Float64() < failureRate {
 		reason := "simulated random failure"
 		log.Printf("worker: job id=%s FAILED — reason: %s", job.Id, reason)
-		failJob(client, job.Id, reason)
+		failJob(c, job.Id, reason)
 		return
 	}
 
 	log.Printf("worker: job id=%s completed successfully", job.Id)
-	completeJob(client, job.Id)
+	completeJob(c, job.Id)
 }
 
-// sendHeartbeats notifies the coordinator that job id is still being worked
-// on, once every heartbeatInterval, until stop is closed.
-func sendHeartbeats(client pb.JobQueueClient, id string, stop <-chan struct{}) {
+// sendHeartbeats notifies the leader that job id is still being worked on.
+//
+// Heartbeats are deliberately best-effort. They are not replicated, so after a
+// failover the new leader has none — it grants every running job a fresh
+// window, and the next tick of this loop re-establishes liveness.
+func sendHeartbeats(c *client.Client, id string, stop <-chan struct{}) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
@@ -108,9 +138,10 @@ func sendHeartbeats(client pb.JobQueueClient, id string, stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_, err := client.SendHeartbeat(ctx, &pb.SendHeartbeatRequest{Id: id})
-			cancel()
+			err := c.Call(context.Background(), "SendHeartbeat", func(ctx context.Context, cl pb.JobQueueClient) error {
+				_, err := cl.SendHeartbeat(ctx, &pb.SendHeartbeatRequest{Id: id})
+				return err
+			})
 			if err != nil {
 				log.Printf("worker: SendHeartbeat error for id=%s: %v", id, err)
 			}
@@ -118,26 +149,43 @@ func sendHeartbeats(client pb.JobQueueClient, id string, stop <-chan struct{}) {
 	}
 }
 
-// completeJob calls CompleteJob with retry-on-transient-error.
-func completeJob(client pb.JobQueueClient, id string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// completeJob reports success, retrying across leadership changes.
+func completeJob(c *client.Client, id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), completionTimeout)
 	defer cancel()
 
-	_, err := client.CompleteJob(ctx, &pb.CompleteJobRequest{Id: id})
+	err := c.Call(ctx, "CompleteJob", func(ctx context.Context, cl pb.JobQueueClient) error {
+		_, err := cl.CompleteJob(ctx, &pb.CompleteJobRequest{Id: id})
+		return err
+	})
 	if err != nil {
+		if alreadyResolved(err) {
+			// A retry landed after the first attempt had in fact succeeded, or
+			// the watchdog reclaimed the job while we were working. Either way
+			// the job is no longer ours and there is nothing to report.
+			log.Printf("worker: job id=%s was already resolved by the cluster: %v", id, err)
+			return
+		}
 		log.Printf("worker: CompleteJob error for id=%s: %v", id, err)
 		return
 	}
 	log.Printf("worker: coordinator acknowledged completion id=%s", id)
 }
 
-// failJob calls FailJob and logs the coordinator's response.
-func failJob(client pb.JobQueueClient, id, reason string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+// failJob reports a failed attempt, retrying across leadership changes.
+func failJob(c *client.Client, id, reason string) {
+	ctx, cancel := context.WithTimeout(context.Background(), completionTimeout)
 	defer cancel()
 
-	_, err := client.FailJob(ctx, &pb.FailJobRequest{Id: id, Reason: reason})
+	err := c.Call(ctx, "FailJob", func(ctx context.Context, cl pb.JobQueueClient) error {
+		_, err := cl.FailJob(ctx, &pb.FailJobRequest{Id: id, Reason: reason})
+		return err
+	})
 	if err != nil {
+		if alreadyResolved(err) {
+			log.Printf("worker: job id=%s was already resolved by the cluster: %v", id, err)
+			return
+		}
 		log.Printf("worker: FailJob error for id=%s: %v", id, err)
 		return
 	}
@@ -154,4 +202,19 @@ func workDuration() time.Duration {
 func isNotFound(err error) bool {
 	s, ok := status.FromError(err)
 	return ok && s.Code() == codes.NotFound
+}
+
+// alreadyResolved reports whether the cluster rejected an outcome because the
+// job has already left RUNNING — completed by an earlier attempt of ours, or
+// requeued by the watchdog. It is distinct from a leadership redirect, which
+// shares the FailedPrecondition code but carries a NotLeader detail.
+func alreadyResolved(err error) bool {
+	if _, isRedirect := client.NotLeaderDetail(err); isRedirect {
+		return false
+	}
+	s, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	return s.Code() == codes.FailedPrecondition || s.Code() == codes.NotFound
 }

@@ -576,6 +576,71 @@ func (*SendHeartbeatResponse) Descriptor() ([]byte, []int) {
 	return file_proto_queue_proto_rawDescGZIP(), []int{10}
 }
 
+// NotLeader is attached as an error detail (via status.WithDetails) to a
+// FailedPrecondition returned by a coordinator that is not the current leader.
+//
+// It travels as a detail rather than as a field on each response so that
+// adding leader redirection costs one message instead of changing all five
+// existing response types.
+type NotLeader struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// leader_id is the Raft id of the current leader, for logging.
+	LeaderId string `protobuf:"bytes,1,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	// leader_addr is the gRPC address to retry against — not the leader's Raft
+	// address, which speaks a different protocol.
+	//
+	// Empty means no leader is known right now, i.e. an election is in progress.
+	// That is a "come back shortly", not a failure: back off and retry rather
+	// than giving up on the job.
+	LeaderAddr    string `protobuf:"bytes,2,opt,name=leader_addr,json=leaderAddr,proto3" json:"leader_addr,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NotLeader) Reset() {
+	*x = NotLeader{}
+	mi := &file_proto_queue_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NotLeader) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NotLeader) ProtoMessage() {}
+
+func (x *NotLeader) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_queue_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NotLeader.ProtoReflect.Descriptor instead.
+func (*NotLeader) Descriptor() ([]byte, []int) {
+	return file_proto_queue_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *NotLeader) GetLeaderId() string {
+	if x != nil {
+		return x.LeaderId
+	}
+	return ""
+}
+
+func (x *NotLeader) GetLeaderAddr() string {
+	if x != nil {
+		return x.LeaderAddr
+	}
+	return ""
+}
+
 var File_proto_queue_proto protoreflect.FileDescriptor
 
 const file_proto_queue_proto_rawDesc = "" +
@@ -606,7 +671,11 @@ const file_proto_queue_proto_rawDesc = "" +
 	"\x0fFailJobResponse\"&\n" +
 	"\x14SendHeartbeatRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"\x17\n" +
-	"\x15SendHeartbeatResponse*X\n" +
+	"\x15SendHeartbeatResponse\"I\n" +
+	"\tNotLeader\x12\x1b\n" +
+	"\tleader_id\x18\x01 \x01(\tR\bleaderId\x12\x1f\n" +
+	"\vleader_addr\x18\x02 \x01(\tR\n" +
+	"leaderAddr*X\n" +
 	"\tJobStatus\x12\v\n" +
 	"\aPENDING\x10\x00\x12\v\n" +
 	"\aRUNNING\x10\x01\x12\r\n" +
@@ -634,7 +703,7 @@ func file_proto_queue_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_queue_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_proto_queue_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_proto_queue_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_proto_queue_proto_goTypes = []any{
 	(JobStatus)(0),                // 0: queue.JobStatus
 	(*Job)(nil),                   // 1: queue.Job
@@ -648,6 +717,7 @@ var file_proto_queue_proto_goTypes = []any{
 	(*FailJobResponse)(nil),       // 9: queue.FailJobResponse
 	(*SendHeartbeatRequest)(nil),  // 10: queue.SendHeartbeatRequest
 	(*SendHeartbeatResponse)(nil), // 11: queue.SendHeartbeatResponse
+	(*NotLeader)(nil),             // 12: queue.NotLeader
 }
 var file_proto_queue_proto_depIdxs = []int32{
 	0,  // 0: queue.Job.status:type_name -> queue.JobStatus
@@ -680,7 +750,7 @@ func file_proto_queue_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_queue_proto_rawDesc), len(file_proto_queue_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   11,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
