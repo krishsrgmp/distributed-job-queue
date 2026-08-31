@@ -1,157 +1,192 @@
+// Command coordinator runs one node of the job-queue cluster.
+//
+// Three of these form a Raft group. Only the leader dispatches jobs; followers
+// replicate its decisions and stand ready to take over. Every state change
+// reaches the queue through the Raft log (see internal/fsm) — the handlers here
+// only translate worker RPCs into commands and back.
 package main
 
 import (
 	"context"
 	"errors"
+	"flag"
 	"log"
 	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
 	"time"
 
+	"github.com/hashicorp/raft"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"job-queue/internal/cluster"
+	"job-queue/internal/fsm"
 	"job-queue/internal/queue"
 	"job-queue/internal/store"
 	pb "job-queue/proto"
 )
 
 const (
-	listenAddr = ":50051"
-	dbPath     = "jobs.db"
-
-	// watchdogInterval is how often the coordinator scans for RUNNING jobs
-	// that have gone quiet, and heartbeatTimeout is how long a job may go
-	// without a heartbeat before it's presumed abandoned by its worker.
+	// watchdogInterval is how often the leader scans for RUNNING jobs that have
+	// gone quiet, and heartbeatTimeout is how long a job may go without a
+	// heartbeat before it's presumed abandoned by its worker.
 	watchdogInterval = 5 * time.Second
 	heartbeatTimeout = 10 * time.Second
+
+	// applyTimeout bounds how long a handler waits for its command to be
+	// committed and applied across the cluster.
+	applyTimeout = 5 * time.Second
+
+	// barrierTimeout bounds how long a fresh leader waits for its FSM to finish
+	// replaying before it acts on queue state directly.
+	barrierTimeout = 10 * time.Second
 )
 
-// server implements pb.JobQueueServer, combining the in-memory queue with
-// SQLite persistence so every state change is durable.
+// server implements pb.JobQueueServer on top of the Raft node.
+//
+// It holds the queue directly as well, for the three things that deliberately
+// bypass replication: recording heartbeats, the poll pre-check, and the stale
+// scan. All of those are leader-local by design.
 type server struct {
 	pb.UnimplementedJobQueueServer
-	q *queue.Queue
-	s *store.Store
+	node *cluster.Node
+	q    *queue.Queue
 }
 
-// SubmitJob enqueues a new PENDING job and persists it, returning the
-// generated id. run_after is a unix timestamp in seconds; 0 (or any value in
-// the past) makes the job immediately eligible for Poll.
+// apply proposes a command and waits for it to be committed and applied.
+//
+// Two layers of failure are possible and mean different things. An error from
+// the future itself is a Raft problem — most often that this node is not the
+// leader. A value of type error in the response is a domain outcome computed
+// identically by every replica, and maps to the same gRPC codes as before.
+func (s *server) apply(data []byte, id string) (any, error) {
+	future := s.node.Raft.Apply(data, applyTimeout)
+	if err := future.Error(); err != nil {
+		return nil, grpcErrFromRaft(err)
+	}
+	if err, ok := future.Response().(error); ok {
+		return nil, grpcErrFromQueue(err, id)
+	}
+	return future.Response(), nil
+}
+
+// SubmitJob enqueues a new PENDING job. run_after is a unix timestamp in
+// seconds; 0 (or any value in the past) makes the job immediately eligible.
 func (s *server) SubmitJob(_ context.Context, req *pb.SubmitJobRequest) (*pb.SubmitJobResponse, error) {
 	if len(req.Payload) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "payload is required")
 	}
 
-	var (
-		job *pb.Job
-		err error
-	)
-	if req.RunAfter > 0 {
-		job, err = s.q.EnqueueDelayed(req.Payload, req.RunAfter)
-	} else {
-		job, err = s.q.Enqueue(req.Payload)
-	}
+	// The id is generated here, before the command is proposed, so that every
+	// replica applying this entry inserts the same job.
+	data, id, err := fsm.EncodeSubmit(req.Payload, req.RunAfter)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "enqueue failed: %v", err)
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	if _, err := s.apply(data, id); err != nil {
+		return nil, err
 	}
 
-	if err := s.s.Save(job); err != nil {
-		return nil, status.Errorf(codes.Internal, "persist failed: %v", err)
-	}
-
-	log.Printf("coordinator: submitted job id=%s payload=%q run_after=%d", job.Id, job.Payload, job.RunAfter)
-	return &pb.SubmitJobResponse{Id: job.Id}, nil
+	log.Printf("coordinator: submitted job id=%s payload=%q run_after=%d", id, req.Payload, req.RunAfter)
+	return &pb.SubmitJobResponse{Id: id}, nil
 }
 
-// PollJob transitions the next pending job to RUNNING, persists the change,
-// and returns the job to the worker.
+// PollJob transitions the next eligible job to RUNNING and returns it.
 func (s *server) PollJob(_ context.Context, _ *pb.PollJobRequest) (*pb.PollJobResponse, error) {
-	job, err := s.q.Poll()
-	if err != nil {
-		if errors.Is(err, queue.ErrNoJobAvailable) {
-			return nil, status.Error(codes.NotFound, "no pending job available")
-		}
-		return nil, status.Errorf(codes.Internal, "poll failed: %v", err)
+	// Idle workers poll every couple of seconds. Without this read-only
+	// pre-check each of those polls would append a Raft entry that dispatches
+	// nothing, and the log would grow whether or not there was any work.
+	//
+	// Guarded by the leader check so a follower still falls through to Apply
+	// and gets a proper not-leader answer rather than a misleading NotFound.
+	if s.node.IsLeader() && !s.q.HasEligible(time.Now().Unix()) {
+		return nil, status.Error(codes.NotFound, "no pending job available")
 	}
 
-	if err := s.s.UpdateStatus(job); err != nil {
-		// Non-fatal: the job is already RUNNING in memory; log and continue.
-		log.Printf("coordinator: WARNING — could not persist RUNNING status for id=%s: %v", job.Id, err)
+	data, err := fsm.EncodePoll()
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
+	}
+	resp, err := s.apply(data, "")
+	if err != nil {
+		return nil, err
+	}
+
+	job, ok := resp.(*pb.Job)
+	if !ok {
+		return nil, status.Errorf(codes.Internal, "poll returned unexpected result %T", resp)
 	}
 
 	log.Printf("coordinator: dispatched job id=%s payload=%q", job.Id, job.Payload)
 	return &pb.PollJobResponse{Job: job}, nil
 }
 
-// CompleteJob marks a job done in both the in-memory queue and the database.
+// CompleteJob marks a job done across the cluster.
 func (s *server) CompleteJob(_ context.Context, req *pb.CompleteJobRequest) (*pb.CompleteJobResponse, error) {
 	if req.Id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
 
-	if err := s.q.Complete(req.Id); err != nil {
-		return nil, grpcErrFromQueue(err, req.Id)
+	data, err := fsm.EncodeComplete(req.Id)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
-
-	job := &pb.Job{Id: req.Id, Status: pb.JobStatus_COMPLETED}
-	if err := s.s.UpdateStatus(job); err != nil {
-		// The job is COMPLETED in memory but the durable record still says
-		// RUNNING. Report failure rather than let the worker believe the
-		// completion was recorded; the job will be recovered on restart.
-		log.Printf("coordinator: ERROR — could not persist COMPLETED status for id=%s: %v", req.Id, err)
-		return nil, status.Errorf(codes.Internal, "could not persist completion for job %q: %v", req.Id, err)
+	if _, err := s.apply(data, req.Id); err != nil {
+		return nil, err
 	}
 
 	log.Printf("coordinator: completed job id=%s", req.Id)
 	return &pb.CompleteJobResponse{}, nil
 }
 
-// FailJob marks a job failed in both the in-memory queue and the database.
+// FailJob records a failed attempt and applies exponential backoff.
 func (s *server) FailJob(_ context.Context, req *pb.FailJobRequest) (*pb.FailJobResponse, error) {
 	if req.Id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
 
-	if err := s.q.Fail(req.Id, req.Reason); err != nil {
-		return nil, grpcErrFromQueue(err, req.Id)
-	}
-
-	// Read the updated job back from the in-memory queue (retry_count already incremented).
-	updated, err := s.q.Get(req.Id)
+	data, err := fsm.EncodeFail(req.Id, req.Reason)
 	if err != nil {
-		log.Printf("coordinator: WARNING — could not read updated job id=%s: %v", req.Id, err)
-		updated = &pb.Job{Id: req.Id, Status: pb.JobStatus_FAILED}
+		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
-	if err := s.s.UpdateStatus(updated); err != nil {
-		// In-memory state has advanced (retry_count incremented, status set)
-		// but the durable record has not. Report failure rather than claim
-		// the outcome was recorded.
-		log.Printf("coordinator: ERROR — could not persist FAILED status for id=%s: %v", req.Id, err)
-		return nil, status.Errorf(codes.Internal, "could not persist failure for job %q: %v", req.Id, err)
+	if _, err := s.apply(data, req.Id); err != nil {
+		return nil, err
 	}
 
 	log.Printf("coordinator: failed job id=%s reason=%q", req.Id, req.Reason)
 	return &pb.FailJobResponse{}, nil
 }
 
-// SendHeartbeat records that a worker is still actively processing a
-// RUNNING job, resetting its stale-job deadline.
+// SendHeartbeat records that a worker is still processing a RUNNING job.
+//
+// This is the one worker RPC that never touches Raft. Heartbeats are
+// high-volume ephemeral liveness signals, not durable state worth replicating,
+// so they only update the leader's in-memory map. The cost of that choice is
+// paid at failover: a new leader has no heartbeat history, which is why gaining
+// leadership resets every RUNNING job's deadline (see watchLeadership).
 func (s *server) SendHeartbeat(_ context.Context, req *pb.SendHeartbeatRequest) (*pb.SendHeartbeatResponse, error) {
 	if req.Id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	if !s.node.IsLeader() {
+		return nil, grpcErrFromRaft(raft.ErrNotLeader)
 	}
 
 	if err := s.q.Heartbeat(req.Id); err != nil {
 		return nil, grpcErrFromQueue(err, req.Id)
 	}
-
 	return &pb.SendHeartbeatResponse{}, nil
 }
 
 // grpcErrFromQueue maps domain errors to gRPC status codes.
 func grpcErrFromQueue(err error, id string) error {
 	switch {
+	case errors.Is(err, queue.ErrNoJobAvailable):
+		return status.Error(codes.NotFound, "no pending job available")
 	case errors.Is(err, queue.ErrJobNotFound):
 		return status.Errorf(codes.NotFound, "job %q not found", id)
 	case errors.Is(err, queue.ErrBadTransition):
@@ -161,96 +196,199 @@ func grpcErrFromQueue(err error, id string) error {
 	}
 }
 
-// watchStaleJobs periodically requeues RUNNING jobs whose worker has stopped
-// sending heartbeats, presuming the worker crashed or lost connectivity.
-// This does not increment retry_count — the job itself never failed.
-func watchStaleJobs(q *queue.Queue, st *store.Store) {
+// grpcErrFromRaft maps replication failures to gRPC status codes.
+//
+// Stage 4 replaces the not-leader case with a NotLeader error detail carrying
+// the current leader's address, so workers can redirect themselves instead of
+// just backing off.
+func grpcErrFromRaft(err error) error {
+	switch {
+	case errors.Is(err, raft.ErrNotLeader),
+		errors.Is(err, raft.ErrLeadershipLost),
+		errors.Is(err, raft.ErrLeadershipTransferInProgress):
+		return status.Error(codes.FailedPrecondition, "not leader")
+	case errors.Is(err, raft.ErrRaftShutdown):
+		return status.Error(codes.Unavailable, "coordinator is shutting down")
+	case errors.Is(err, raft.ErrEnqueueTimeout):
+		return status.Error(codes.DeadlineExceeded, "timed out replicating the command")
+	default:
+		return status.Errorf(codes.Internal, "replication failed: %v", err)
+	}
+}
+
+// watchLeadership reacts to this node gaining or losing leadership.
+//
+// Gaining it is the interesting case. Heartbeats are not replicated, so a fresh
+// leader knows which jobs are RUNNING but nothing about which workers are still
+// alive — every one of them would look abandoned on the first watchdog tick.
+// Resetting the deadlines gives each worker one full heartbeatTimeout window to
+// check in before anything is reclaimed.
+func (s *server) watchLeadership(stop <-chan struct{}) {
+	leaderCh := s.node.Raft.LeaderCh()
+	for {
+		select {
+		case <-stop:
+			return
+		case isLeader := <-leaderCh:
+			if !isLeader {
+				log.Printf("coordinator: lost leadership — standing by as a follower")
+				continue
+			}
+
+			// Winning the election does not mean the FSM has caught up —
+			// entries from earlier terms may still be replaying. Resetting
+			// heartbeats before that finishes would only cover the jobs
+			// restored so far, and the rest would look abandoned. Wait for the
+			// FSM to catch up so the reset sees every RUNNING job.
+			if err := s.node.Barrier(barrierTimeout); err != nil {
+				log.Printf("coordinator: WARNING — FSM catch-up barrier failed: %v; "+
+					"resetting heartbeats against a possibly incomplete queue", err)
+			}
+
+			n := s.q.ResetHeartbeats(time.Now())
+			log.Printf("coordinator: became leader — reset heartbeats for %d running job(s), "+
+				"workers have %s to check in", n, heartbeatTimeout)
+		}
+	}
+}
+
+// watchStaleJobs requeues RUNNING jobs whose worker has stopped sending
+// heartbeats, presuming the worker crashed or lost connectivity.
+//
+// Leader-only: the stale set is derived from the leader's local heartbeat map,
+// which followers do not have. The decision therefore travels through the log
+// as an explicit list of ids rather than being recomputed per node.
+func (s *server) watchStaleJobs(stop <-chan struct{}) {
 	ticker := time.NewTicker(watchdogInterval)
 	defer ticker.Stop()
 
-	for range ticker.C {
-		for _, id := range q.StaleRunningJobs(heartbeatTimeout) {
-			if err := q.RequeueStale(id); err != nil {
-				log.Printf("coordinator: WARNING — could not requeue stale job id=%s: %v", id, err)
-				continue
-			}
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
 
-			job, err := q.Get(id)
-			if err != nil {
-				log.Printf("coordinator: WARNING — could not read requeued job id=%s: %v", id, err)
-				continue
-			}
-			if err := st.UpdateStatus(job); err != nil {
-				log.Printf("coordinator: WARNING — could not persist requeued job id=%s: %v", id, err)
-			}
+		if !s.node.IsLeader() {
+			continue
+		}
+		stale := s.q.StaleRunningJobs(heartbeatTimeout)
+		if len(stale) == 0 {
+			continue
+		}
 
-			log.Printf("coordinator: requeued job id=%s — no heartbeat for %s+", id, heartbeatTimeout)
+		data, err := fsm.EncodeRequeueStale(stale)
+		if err != nil {
+			log.Printf("coordinator: WARNING — could not encode requeue command: %v", err)
+			continue
+		}
+		resp, err := s.apply(data, "")
+		if err != nil {
+			// Losing leadership mid-tick is normal; the next leader will
+			// rescan after its own grace window.
+			log.Printf("coordinator: WARNING — could not requeue stale jobs: %v", err)
+			continue
+		}
+
+		if requeued, ok := resp.([]string); ok && len(requeued) > 0 {
+			log.Printf("coordinator: requeued %d job(s) with no heartbeat for %s+: %v",
+				len(requeued), heartbeatTimeout, requeued)
 		}
 	}
 }
 
 func main() {
+	nodeID := flag.String("node-id", "", "this node's id; must appear in --peers")
+	peersSpec := flag.String("peers", "", "cluster topology: id=grpcAddr@raftAddr,... (identical on every node)")
+	dataDir := flag.String("data-dir", "", "directory for this node's database and raft state (default data/<node-id>)")
+	bootstrap := flag.Bool("bootstrap", false, "bootstrap a new cluster from --peers; takes effect only on a node with no existing state")
+	flag.Parse()
+
+	if *nodeID == "" {
+		log.Fatalf("coordinator: --node-id is required")
+	}
+	peers, err := cluster.ParsePeers(*peersSpec)
+	if err != nil {
+		log.Fatalf("coordinator: %v", err)
+	}
+	self, err := cluster.Find(peers, *nodeID)
+	if err != nil {
+		log.Fatalf("coordinator: %v", err)
+	}
+
+	dir := *dataDir
+	if dir == "" {
+		dir = filepath.Join("data", *nodeID)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		log.Fatalf("coordinator: create data dir %s: %v", dir, err)
+	}
+
 	// ── Store ─────────────────────────────────────────────────────────────────
+	// Each node keeps its own database. It is a mirror of this node's FSM, not
+	// the recovery source — that is the Raft log and its snapshots, which is
+	// why there is no longer any replay-from-SQLite step at startup.
+	dbPath := filepath.Join(dir, "jobs.db")
 	st, err := store.Open(dbPath)
 	if err != nil {
 		log.Fatalf("coordinator: open store: %v", err)
 	}
-	defer st.Close()
 	log.Printf("coordinator: opened database %q", dbPath)
 
-	// ── In-memory queue ───────────────────────────────────────────────────────
+	// ── Replicated state machine ──────────────────────────────────────────────
 	q := queue.New()
-
-	// Replay any unfinished jobs (PENDING / RUNNING) from the previous run.
-	// Jobs that were RUNNING when the coordinator last crashed are reset to
-	// PENDING so they will be re-dispatched.
-	unfinished, err := st.GetUnfinished()
+	node, err := cluster.Start(cluster.Config{
+		NodeID:    *nodeID,
+		DataDir:   dir,
+		Peers:     peers,
+		Bootstrap: *bootstrap,
+	}, fsm.New(q, st))
 	if err != nil {
-		log.Fatalf("coordinator: load unfinished jobs: %v", err)
-	}
-	for _, job := range unfinished {
-		if job.Status == pb.JobStatus_RUNNING {
-			log.Printf("coordinator: resetting crashed job id=%s to PENDING", job.Id)
-			job.Status = pb.JobStatus_PENDING
-			job.RunAfter = 0 // immediately eligible; any prior backoff no longer applies
-			if err := st.UpdateStatus(job); err != nil {
-				log.Printf("coordinator: WARNING — could not reset id=%s: %v", job.Id, err)
-			}
-		}
-		if err := q.EnqueueExisting(job); err != nil {
-			log.Printf("coordinator: WARNING — could not replay id=%s: %v", job.Id, err)
-		}
-	}
-	if len(unfinished) > 0 {
-		log.Printf("coordinator: replayed %d unfinished job(s) from database", len(unfinished))
-	} else {
-		log.Printf("coordinator: no unfinished jobs in database — seeding demo jobs")
-		for _, payload := range []string{"task-alpha", "task-beta", "task-gamma"} {
-			job, err := q.Enqueue([]byte(payload))
-			if err != nil {
-				log.Fatalf("coordinator: enqueue: %v", err)
-			}
-			if err := st.Save(job); err != nil {
-				log.Fatalf("coordinator: save job: %v", err)
-			}
-			log.Printf("coordinator: enqueued job id=%s payload=%s", job.Id, payload)
-		}
+		st.Close()
+		log.Fatalf("coordinator: %v", err)
 	}
 
-	// ── Stale-job watchdog ────────────────────────────────────────────────────
-	go watchStaleJobs(q, st)
+	srv := &server{node: node, q: q}
+
+	stop := make(chan struct{})
+	go srv.watchLeadership(stop)
+	go srv.watchStaleJobs(stop)
 
 	// ── gRPC server ───────────────────────────────────────────────────────────
-	lis, err := net.Listen("tcp", listenAddr)
+	lis, err := net.Listen("tcp", self.GRPCAddr)
 	if err != nil {
-		log.Fatalf("coordinator: listen on %s: %v", listenAddr, err)
+		node.Shutdown()
+		st.Close()
+		log.Fatalf("coordinator: listen on %s: %v", self.GRPCAddr, err)
 	}
 
 	grpcServer := grpc.NewServer()
-	pb.RegisterJobQueueServer(grpcServer, &server{q: q, s: st})
+	pb.RegisterJobQueueServer(grpcServer, srv)
 
-	log.Printf("coordinator: gRPC server listening on %s", listenAddr)
-	if err := grpcServer.Serve(lis); err != nil {
-		log.Fatalf("coordinator: server stopped: %v", err)
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- grpcServer.Serve(lis) }()
+	log.Printf("coordinator: node %s serving gRPC on %s", *nodeID, self.GRPCAddr)
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case received := <-sig:
+		log.Printf("coordinator: received %s, shutting down", received)
+	case err := <-serveErr:
+		log.Printf("coordinator: gRPC server stopped: %v", err)
 	}
+
+	// Shutdown order matters. Stop accepting RPCs, then stop Raft so no further
+	// entries are applied, and only then close the database — closing it while
+	// the FSM could still be applying would trip the persist-failure path and
+	// take the process down with a spurious fatal error.
+	close(stop)
+	grpcServer.GracefulStop()
+	if err := node.Shutdown(); err != nil {
+		log.Printf("coordinator: WARNING — raft shutdown: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		log.Printf("coordinator: WARNING — closing store: %v", err)
+	}
+	log.Printf("coordinator: stopped")
 }

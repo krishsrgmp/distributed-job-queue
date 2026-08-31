@@ -8,3 +8,6 @@ jobs.db-shm
 .pids
 /bin/
 /logs/
+
+# Per-node runtime state (SQLite mirror + raft log/snapshots).
+/data/
