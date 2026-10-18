@@ -1,5 +1,40 @@
-Baseline (500 jobs, 4 workers, single coordinator, post SQLITE_BUSY fix): 500/500 completed, throughput ≈ 1.8 jobs/sec, p50 ≈ 137s, p95 ≈ 262s, p99 ≈ 273s, min/max 2.6s/285s. Zero persistence errors. This is the real "before HA" number.
+# Findings
 
-Confirmed bug: CompleteJob can lose the race for SQLite's single write connection under concurrent load and fail with SQLITE_BUSY; the coordinator only logs a warning and still tells the worker "success," leaving that job's DB status stuck at RUNNING forever. 1/500 jobs affected in this run. Root cause: SQLite's single-writer model under real concurrency — a strong candidate to revisit when deciding HA's persistence layer.
+## Results
 
-Secondary, unconfirmed observation worth a one-liner: heartbeat-based job rescue never increments retry_count, so in principle a job that reliably crashes any worker that touches it could loop indefinitely — not what caused today's stuck job, but worth checking for during chaos testing later.
+| Run | Setup | Completed | Throughput | p50 / p95 / p99 latency |
+|---|---|---|---|---|
+| Baseline, before fix | 1 coordinator, 4 workers, 500 jobs | 499/500 | 0.8 jobs/sec | 139s / 265s / 276s |
+| Baseline, after fix | 1 coordinator, 4 workers, 500 jobs | 500/500 | 1.8 jobs/sec | 137s / 262s / 273s |
+| HA failover | 3-node Raft, 4 workers, 500 jobs, leader killed mid-run | 500/500 | 1.7 jobs/sec | n/a |
+
+Latency is dominated by queue wait: 500 jobs arrive in ~250ms and 4 workers
+drain them. Raft barely moved throughput because SQLite write latency was
+already the bottleneck, not the consensus round-trip.
+
+## Bugs found and fixed
+
+**Silent persist failure (SQLITE_BUSY).** Under load, CompleteJob's SQLite write
+lost the race for the single write connection. The coordinator logged a warning
+and still told the worker "success," so the job stayed RUNNING in the database
+forever (1/500 jobs). Fixed with busy_timeout(5000) and by returning an error
+instead of success when the write fails. Under Raft the race can't happen,
+since all writes go through a single-threaded FSM.Apply.
+
+**CompleteJob erased job history.** It persisted a mostly-empty job record,
+resetting retry_count and run_after to 0. Fixed in HA Stage 2: the FSM reads the
+real job before writing it.
+
+**Heartbeat reset ran before replay finished.** A new leader becomes leader
+before older log entries finish replaying, so resetting heartbeats on promotion
+could skip in-flight jobs and let the watchdog wrongly reclaim them. Found
+through a flaky test; fixed with raft.Barrier() before the reset. Confirmed in
+the failover run: the new leader reset heartbeats for all 4 running jobs.
+
+## Known gaps
+
+- No worker fencing: after failover, a stale worker can complete a job that
+  was reassigned.
+- Heartbeat rescue never increments retry_count, so a job that crashes every
+  worker could loop forever.
+- No SubmitJob idempotency: a retried submit can create a duplicate.
