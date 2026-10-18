@@ -11,3 +11,4 @@ jobs.db-shm
 
 # Per-node runtime state (SQLite mirror + raft log/snapshots).
 /data/
+private/
