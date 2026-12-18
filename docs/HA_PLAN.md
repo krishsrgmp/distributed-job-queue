@@ -8,10 +8,10 @@ separate non-atomic steps. It is a single point of failure — if the coordinato
 every worker's `poll()` errors and the whole system stalls until a human restarts it.
 
 The goal is 3 coordinator instances with Raft leader election, so one node can fail
-without stopping job dispatch. The four design decisions supplied by the user (3-node
-quorum, per-node SQLite written synchronously inside `FSM.Apply`, leader-local
-non-replicated heartbeats, and a `NotLeader` error detail for redirect) are taken as
-given and are what this plan builds around.
+without stopping job dispatch. Decision: the plan builds around four fixed design
+decisions: (1) a 3-node quorum, (2) per-node SQLite written synchronously inside
+`FSM.Apply`, (3) leader-local non-replicated heartbeats, and (4) a `NotLeader` error
+detail for redirect.
 
 ---
 
@@ -19,7 +19,7 @@ given and are what this plan builds around.
 
 Every node applies the same log entries in the same order and must reach byte-identical
 state. The existing queue is **not** deterministic — it calls `uuid.NewString()` inside
-`EnqueueDelayed` ([queue.go:50](internal/queue/queue.go:50)) and `time.Now()` inside
+`EnqueueDelayed` (`internal/queue/queue.go`) and `time.Now()` inside
 `Poll`, `Fail`, `Heartbeat`, and `RequeueStale`. If two nodes call `time.Now()` they can
 disagree about whether a delayed job's `RunAfter` has elapsed and dispatch *different*
 jobs for the same log index.
@@ -90,7 +90,7 @@ succeed. There is no way to return an error and stay consistent, because
 `hashicorp/raft` has already committed the entry and the in-memory mutation has already
 happened. To hold decision #2's invariant ("if a node is up, its DB matches its FSM
 exactly"), the FSM retries the write a bounded number of times and then **`log.Fatalf`s
-the process** (confirmed with the user). A node that cannot persist takes itself out of
+the process**. Decision: a node that cannot persist takes itself out of
 the cluster; the remaining two keep quorum and it recovers from the Raft log on restart.
 This is a real behavior change from today's "log a warning and continue" — a transient
 disk problem now crashes a node rather than silently diverging it.
@@ -118,7 +118,7 @@ stamps every RUNNING job with "now", giving workers one full `heartbeatTimeout` 
 
 ### SQLite tuning (decision #2)
 
-In [store.go:37](internal/store/store.go:37): add `_pragma=journal_mode(WAL)` and
+In `internal/store/store.go`: add `_pragma=journal_mode(WAL)` and
 `_pragma=synchronous(NORMAL)` to the DSN, raise `SetMaxOpenConns(1)` to ~8. Keep
 `busy_timeout(5000)`. Note that `Apply` is single-threaded by Raft, so this mainly helps
 concurrent readers (the loadtest's read-only handle) rather than the write path — the
@@ -166,10 +166,10 @@ store, `raft.NewFileSnapshotStore(dir, 2, os.Stderr)`, `SnapshotThreshold` /
 volume. New deps: `github.com/hashicorp/raft`, `github.com/hashicorp/raft-boltdb/v2`.
 
 Startup changes to `main()`:
-- **Remove** the `st.GetUnfinished()` replay block ([main.go:207-223](coordinator/main.go:207)).
+- **Remove** the `st.GetUnfinished()` replay block (`coordinator/main.go`).
   SQLite is no longer the recovery source — the Raft log and snapshots are. Replaying
   from the DB *and* from the log would double-load.
-- **Remove** the demo-job seeding block ([main.go:227-238](coordinator/main.go:227)) —
+- **Remove** the demo-job seeding block (`coordinator/main.go`) —
   with three nodes it would seed three times over, and the loadtest submits its own jobs.
 - Add `signal.Notify` + `grpcServer.GracefulStop()` + `raft.Shutdown()`, and give
   `watchStaleJobs` a stop channel. There is no shutdown path at all today.
@@ -229,7 +229,7 @@ harmless direction: a false positive just means `Apply` returns `ErrNoJobAvailab
 
 **Worker side must change too.** Today `completeJob`/`failJob` do not retry despite the
 comment claiming they do, and the address is hardcoded
-([worker/main.go](worker/main.go)). A follower's redirect would silently orphan a job.
+(`worker/main.go`). A follower's redirect would silently orphan a job.
 The worker needs a small client wrapper that holds the current leader address, decodes
 the `NotLeader` detail via `status.FromError` + `details()`, reconnects, and retries.
 
@@ -302,7 +302,7 @@ Each stage is independently reviewable and leaves the tree building and passing 
    ./start-system.sh 4 && go run ./cmd/loadtest --jobs 500 --db data/node1/jobs.db
    ```
    Mid-run, kill the leader by its exact PID from `.pids`. Expect: election completes,
-   workers redirect, 500/500 jobs terminal, and NOTES.md's ~1.8 jobs/sec baseline as the
+   workers redirect, 500/500 jobs terminal, and FINDINGS.md's ~1.8 jobs/sec baseline as the
    comparison point (per-node throughput is still SQLite-bound by design).
 6. Consistency check after the run: compare `SELECT id, status FROM jobs ORDER BY id`
    across all three `data/nodeN/jobs.db` files — they must be identical on any node that
@@ -315,11 +315,23 @@ Each stage is independently reviewable and leaves the tree building and passing 
 - **No worker fencing.** `CompleteJob`/`FailJob` carry only a job id, no worker identity.
   After a failover a stale worker can still complete a job that has been reassigned. This
   exists today; Raft does not make it worse but does make it easier to hit.
-- `RequeueStale` still does not increment `retry_count` (NOTES.md item 3) — a poison-pill
+- `RequeueStale` still does not increment `retry_count` (see Known gaps in FINDINGS.md) — a poison-pill
   job can loop forever. Unchanged by this work.
 - Incidental fix: `CompleteJob` today persists a zero-valued `pb.Job`, clobbering
-  `retry_count`/`run_after` to 0 ([main.go:97](coordinator/main.go:97)). Routing through
+  `retry_count`/`run_after` to 0 (`coordinator/main.go`). Routing through
   the FSM, which reads the real job back before persisting, fixes this for free.
+
+---
+
+## Deviations from the plan
+
+- **Addresses come from `--peers`.** Stage 3 replaced the planned `--grpc-addr` and
+  `--raft-addr` flags with addresses taken from each node's entry in `--peers`. The
+  implemented flags are `--node-id`, `--peers`, `--data-dir` and `--bootstrap`.
+- **The load test watches all three databases.** Instead of a single `--db` file,
+  `cmd/loadtest` takes a comma-separated list (default: all three
+  `data/nodeN/jobs.db` files) so it keeps reading correct state through a failover
+  rather than stalling on a node that died.
 
 ---
 
