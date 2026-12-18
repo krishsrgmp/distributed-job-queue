@@ -303,7 +303,7 @@ Each stage is independently reviewable and leaves the tree building and passing 
    ```
    Mid-run, kill the leader by its exact PID from `.pids`. Expect: election completes,
    workers redirect, 500/500 jobs terminal, and FINDINGS.md's ~1.8 jobs/sec baseline as the
-   comparison point (per-node throughput is still SQLite-bound by design).
+   comparison point (throughput at this load is bounded by the workers' simulated job time).
 6. Consistency check after the run: compare `SELECT id, status FROM jobs ORDER BY id`
    across all three `data/nodeN/jobs.db` files — they must be identical on any node that
    is up.

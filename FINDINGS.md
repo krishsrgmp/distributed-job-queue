@@ -9,8 +9,21 @@
 | HA failover | 3-node Raft, 4 workers, 500 jobs, leader killed mid-run | 500/500 | 1.7 jobs/sec | n/a |
 
 Latency is dominated by queue wait: 500 jobs arrive in ~250ms and 4 workers
-drain them. Raft barely moved throughput because SQLite write latency was
-already the bottleneck, not the consensus round-trip.
+drain them.
+
+The before-fix figure is low because one job never reached a terminal state.
+The load test then waits until its timeout and measures wall time to that
+point, which stretched the run and gave 0.8 jobs/sec.
+
+## What limits throughput
+
+Throughput at this load is bounded by the workers' simulated job time, not by
+the coordinator. Each simulated job sleeps 1-3 s (mean 2 s), and 10% of runs
+fail and are retried up to 3 times, which is about 1.11 runs per job. Four
+workers can therefore finish at most 4 / 2 s / 1.11 = about 1.80 jobs/sec,
+which matches the measured 1.8. Raft and SQLite add milliseconds per job, so
+they don't show at this load. The HA run's 1.7 fits the pause during the
+failover. The coordinator's own throughput ceiling has not been measured yet.
 
 ## Bugs found and fixed
 
