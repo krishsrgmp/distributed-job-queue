@@ -79,6 +79,20 @@ Stop everything:
 
 It kills only the PIDs recorded in `.pids`, and only if each is still running one of this project's binaries. Use `go test -race ./...` to run the unit tests.
 
+### Chaos testing
+
+With no cluster running (the harness starts its own, and wipes `data/` and `logs/` first):
+
+```bash
+go run ./cmd/chaos --scenario worker-pause
+```
+
+```bash
+go run ./cmd/chaos --scenario leader-pause
+```
+
+Worker-pause shows the known fencing gap: a worker paused past the heartbeat timeout resumes, finishes, and is credited for a job another worker is also running, so the work runs twice. Leader-pause is a control and passes. Results are in [FINDINGS.md](FINDINGS.md).
+
 ## Results and bugs found
 
 | Run | Setup | Completed | Throughput |
