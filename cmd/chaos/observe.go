@@ -19,7 +19,37 @@ import (
 var (
 	workerIDRe = regexp.MustCompile(`^\[([0-9a-f]{8})\] `)
 	ackRe      = regexp.MustCompile(`worker: coordinator acknowledged completion id=(\S+)`)
+	executeRe  = regexp.MustCompile(`worker: executing job id=(\S+)`)
 )
+
+// findLine returns the 1-based number and text of the first line in path that
+// contains every one of the given substrings, or 0 if there is none.
+func findLine(path string, subs ...string) (int, string) {
+	for i, l := range readLines(path) {
+		all := true
+		for _, s := range subs {
+			if !strings.Contains(l, s) {
+				all = false
+				break
+			}
+		}
+		if all {
+			return i + 1, l
+		}
+	}
+	return 0, ""
+}
+
+// linesWith returns every line in path that contains sub, numbered.
+func linesWith(path, sub string) []string {
+	var out []string
+	for i, l := range readLines(path) {
+		if strings.Contains(l, sub) {
+			out = append(out, fmt.Sprintf("%4d: %s", i+1, l))
+		}
+	}
+	return out
+}
 
 // readLines returns a log file's lines; a missing file reads as empty.
 func readLines(path string) []string {

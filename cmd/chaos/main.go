@@ -18,6 +18,7 @@
 // Usage (from the repository root, with no cluster running):
 //
 //	go run ./cmd/chaos --scenario none
+//	go run ./cmd/chaos --scenario worker-pause
 //
 // Each run wipes data/ and logs/ before starting the cluster.
 package main
@@ -50,7 +51,7 @@ const (
 // coordinatorAddrs matches start-system.sh's fixed topology.
 var coordinatorAddrs = []string{"127.0.0.1:50051", "127.0.0.1:50052", "127.0.0.1:50053"}
 
-var scenarios = map[string]bool{"none": true}
+var scenarios = map[string]bool{"none": true, "worker-pause": true}
 
 type options struct {
 	root        string
@@ -71,7 +72,7 @@ func parseFlags(args []string) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("chaos", flag.ContinueOnError)
 	fs.StringVar(&o.root, "root", ".", "repository root (holds start-system.sh)")
-	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none")
+	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause")
 	fs.IntVar(&o.jobs, "jobs", 20, "jobs to submit")
 	fs.IntVar(&o.workers, "workers", 3, "workers to start")
 	fs.Float64Var(&o.failureRate, "failure-rate", 0, "worker --failure-rate")
@@ -118,6 +119,8 @@ type harness struct {
 	terminalAfter time.Duration
 	workersIdle   bool
 	caughtUp      bool
+
+	wp *workerPause // set by the worker-pause scenario
 }
 
 func (h *harness) logf(format string, args ...any) {
@@ -187,6 +190,10 @@ func (h *harness) execute(ctx context.Context) error {
 	switch h.opt.scenario {
 	case "none":
 		h.logf("no fault injected")
+	case "worker-pause":
+		if err := h.runWorkerPause(ctx); err != nil {
+			return err
+		}
 	}
 
 	return h.settle(ctx)

@@ -71,6 +71,7 @@ func (h *harness) gather() *state {
 // invariant checks.
 func (h *harness) check() []result {
 	st := h.gather()
+	h.reportWorkerPause()
 	h.printJobTable(st)
 	return []result{
 		h.checkTerminal(st),
