@@ -72,6 +72,7 @@ func (h *harness) gather() *state {
 func (h *harness) check() []result {
 	st := h.gather()
 	h.reportWorkerPause()
+	h.reportLeaderPause()
 	h.printJobTable(st)
 	return []result{
 		h.checkTerminal(st),
