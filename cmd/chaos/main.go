@@ -1,0 +1,438 @@
+// Command chaos starts the cluster, submits a small batch of jobs, injects a
+// fault, and checks the invariants the queue is supposed to hold:
+//
+//  1. every job ends COMPLETED or PERMANENTLY_FAILED, within a deadline;
+//  2. the coordinator accepts at most one completion per job;
+//  3. each completed job's side effect happens exactly once;
+//  4. every live node's database holds identical rows.
+//
+// It is the yardstick for the fencing work, so it reports evidence for every
+// verdict, not just pass/fail.
+//
+// Process discipline: the harness signals and kills only exact PIDs from
+// .pids, checks each PID is still one of our binaries before signaling it, and
+// resumes anything it stopped on every exit path, including Ctrl-C and errors.
+// There is deliberately no log.Fatal or os.Exit below main: every exit goes
+// through run's single return so the deferred cleanup always runs.
+//
+// Usage (from the repository root, with no cluster running):
+//
+//	go run ./cmd/chaos --scenario none
+//
+// Each run wipes data/ and logs/ before starting the cluster.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"job-queue/internal/client"
+	pb "job-queue/proto"
+)
+
+// Exit codes.
+const (
+	exitPass  = 0 // every check passed
+	exitFail  = 1 // the run completed and at least one check failed
+	exitError = 2 // the harness itself could not complete the run
+)
+
+// coordinatorAddrs matches start-system.sh's fixed topology.
+var coordinatorAddrs = []string{"127.0.0.1:50051", "127.0.0.1:50052", "127.0.0.1:50053"}
+
+var scenarios = map[string]bool{"none": true}
+
+type options struct {
+	root        string
+	scenario    string
+	jobs        int
+	workers     int
+	failureRate float64
+	workMin     time.Duration
+	workMax     time.Duration
+	poll        time.Duration
+	deadline    time.Duration
+	idleTimeout time.Duration
+	catchUp     time.Duration
+	keep        bool
+}
+
+func parseFlags(args []string) (options, error) {
+	var o options
+	fs := flag.NewFlagSet("chaos", flag.ContinueOnError)
+	fs.StringVar(&o.root, "root", ".", "repository root (holds start-system.sh)")
+	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none")
+	fs.IntVar(&o.jobs, "jobs", 20, "jobs to submit")
+	fs.IntVar(&o.workers, "workers", 3, "workers to start")
+	fs.Float64Var(&o.failureRate, "failure-rate", 0, "worker --failure-rate")
+	fs.DurationVar(&o.workMin, "work-min", 4*time.Second, "worker --work-min")
+	fs.DurationVar(&o.workMax, "work-max", 6*time.Second, "worker --work-max")
+	fs.DurationVar(&o.poll, "poll", 100*time.Millisecond, "how often to poll logs and databases")
+	fs.DurationVar(&o.deadline, "deadline", 3*time.Minute,
+		"after submission, how long every job has to become COMPLETED or PERMANENTLY_FAILED")
+	fs.DurationVar(&o.idleTimeout, "idle-timeout", 30*time.Second,
+		"after the jobs are terminal, how long to wait for every worker to go idle")
+	fs.DurationVar(&o.catchUp, "catch-up", 30*time.Second,
+		"how long to wait for every live node's database to match")
+	fs.BoolVar(&o.keep, "keep", false, "leave the cluster running afterwards (stopped processes are still resumed)")
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	if !scenarios[o.scenario] {
+		return o, fmt.Errorf("unknown --scenario %q", o.scenario)
+	}
+	if o.jobs < 1 || o.workers < 2 {
+		return o, errors.New("need --jobs >= 1 and --workers >= 2")
+	}
+	return o, nil
+}
+
+func main() {
+	os.Exit(run())
+}
+
+// harness holds one run's state.
+type harness struct {
+	opt   options
+	root  string
+	start time.Time
+	sig   *signaler
+
+	started   bool // start-system.sh was invoked, so cleanup must stop the cluster
+	cl        *cluster
+	workerIDs map[*proc]string // worker proc -> id printed in its log prefix
+
+	submitted     []string // job ids, in submission order
+	submittedAt   time.Time
+	terminalOK    bool
+	terminalAfter time.Duration
+	workersIdle   bool
+	caughtUp      bool
+}
+
+func (h *harness) logf(format string, args ...any) {
+	fmt.Printf("[chaos +%6.1fs] %s\n", time.Since(h.start).Seconds(), fmt.Sprintf(format, args...))
+}
+
+// run is the harness's only exit path. Cleanup is deferred before anything is
+// started, so it runs on success, on error, on panic and on Ctrl-C.
+func run() (code int) {
+	opt, err := parseFlags(os.Args[1:])
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return exitPass
+		}
+		fmt.Fprintf(os.Stderr, "chaos: %v\n", err)
+		return exitError
+	}
+	root, err := filepath.Abs(opt.root)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "chaos: %v\n", err)
+		return exitError
+	}
+
+	h := &harness{opt: opt, root: root, start: time.Now(), workerIDs: map[*proc]string{}}
+	h.sig = newSignaler(h.logf)
+
+	// Catch Ctrl-C and friends as a context cancellation instead of letting
+	// them kill the process outright. stop() runs last, after cleanup, so a
+	// second Ctrl-C during cleanup cannot cut it short.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	defer func() {
+		if err := h.cleanup(); err != nil {
+			h.logf("CLEANUP ERROR: %v", err)
+			if code == exitPass || code == exitFail {
+				code = exitError
+			}
+		}
+	}()
+
+	if err := h.execute(ctx); err != nil {
+		if ctx.Err() != nil {
+			h.logf("interrupted: %v", err)
+		} else {
+			h.logf("ERROR: %v", err)
+		}
+		return exitError
+	}
+
+	results := h.check()
+	return h.report(results)
+}
+
+// execute runs one scenario end to end, up to the point where the checks can
+// read a settled cluster.
+func (h *harness) execute(ctx context.Context) error {
+	h.logf("scenario=%s jobs=%d workers=%d failure-rate=%v work=%s-%s",
+		h.opt.scenario, h.opt.jobs, h.opt.workers, h.opt.failureRate, h.opt.workMin, h.opt.workMax)
+
+	if err := h.startCluster(ctx); err != nil {
+		return err
+	}
+	if err := h.submit(ctx); err != nil {
+		return err
+	}
+
+	switch h.opt.scenario {
+	case "none":
+		h.logf("no fault injected")
+	}
+
+	return h.settle(ctx)
+}
+
+// startCluster wipes the previous run's state and runs start-system.sh.
+func (h *harness) startCluster(ctx context.Context) error {
+	script := filepath.Join(h.root, "start-system.sh")
+	if _, err := os.Stat(script); err != nil {
+		return fmt.Errorf("--root %s has no start-system.sh: %w", h.root, err)
+	}
+	// Never touch a cluster we did not start: with .pids present, refuse
+	// before setting h.started, so cleanup leaves it alone too.
+	if _, err := os.Stat(filepath.Join(h.root, ".pids")); err == nil {
+		return errors.New(".pids exists, so a cluster may be running; stop it with ./stop-system.sh first")
+	}
+
+	for _, dir := range []string{"data", "logs"} {
+		if err := os.RemoveAll(filepath.Join(h.root, dir)); err != nil {
+			return fmt.Errorf("wipe %s: %w", dir, err)
+		}
+	}
+	h.logf("wiped data/ and logs/")
+
+	workerFlags := fmt.Sprintf("--failure-rate %v --work-min %s --work-max %s",
+		h.opt.failureRate, h.opt.workMin, h.opt.workMax)
+	cmd := exec.Command(script, strconv.Itoa(h.opt.workers))
+	cmd.Dir = h.root
+	cmd.Env = append(os.Environ(), "WORKER_FLAGS="+workerFlags)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	// Own process group: a Ctrl-C at the terminal reaches only the harness,
+	// which then tears the cluster down itself, in order.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	h.started = true
+	h.logf("running start-system.sh %d with WORKER_FLAGS=%q", h.opt.workers, workerFlags)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("start-system.sh: %w", err)
+	}
+
+	cl, err := loadPids(h.root)
+	if err != nil {
+		return fmt.Errorf("read .pids: %w", err)
+	}
+	h.cl = cl
+	if len(cl.coords) != 3 || len(cl.workers) != h.opt.workers {
+		return fmt.Errorf(".pids lists %d coordinators and %d workers, want 3 and %d",
+			len(cl.coords), len(cl.workers), h.opt.workers)
+	}
+	for _, p := range append(append([]*proc{}, cl.coords...), cl.workers...) {
+		if ok, cmdline := isOurs(p); !ok {
+			return fmt.Errorf("%s is not running our binary (cmd: %q)", p, cmdline)
+		}
+	}
+
+	// A worker's id appears in its log once it starts; wait for all of them.
+	ok, err := waitFor(ctx, h.opt.poll, 10*time.Second, func() bool {
+		for _, w := range cl.workers {
+			if h.workerIDs[w] == "" {
+				h.workerIDs[w] = workerID(w)
+			}
+			if h.workerIDs[w] == "" {
+				return false
+			}
+		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("not every worker logged its id within 10s")
+	}
+	for _, p := range cl.coords {
+		h.logf("  %-18s pid=%-6d log=%s", p.role, p.pid, h.rel(p.log))
+	}
+	for _, w := range cl.workers {
+		h.logf("  %-18s pid=%-6d id=%s log=%s", w.role, w.pid, h.workerIDs[w], h.rel(w.log))
+	}
+	return nil
+}
+
+// submit sends the batch through the leader-following client.
+func (h *harness) submit(ctx context.Context) error {
+	c, err := client.New(coordinatorAddrs)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+
+	for i := 1; i <= h.opt.jobs; i++ {
+		var id string
+		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := c.Call(callCtx, "SubmitJob", func(ctx context.Context, cl pb.JobQueueClient) error {
+			resp, err := cl.SubmitJob(ctx, &pb.SubmitJobRequest{Payload: []byte(fmt.Sprintf("chaos-%02d", i))})
+			if err != nil {
+				return err
+			}
+			id = resp.Id
+			return nil
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("submit job %d: %w", i, err)
+		}
+		h.submitted = append(h.submitted, id)
+	}
+	h.submittedAt = time.Now()
+	h.logf("submitted %d jobs", len(h.submitted))
+	return nil
+}
+
+// settle waits until the cluster has nothing left in flight: every job
+// terminal, every worker back in its poll loop, every live node caught up.
+// Timeouts here are recorded, not returned: the checks report them.
+func (h *harness) settle(ctx context.Context) error {
+	// A scenario must resume what it stopped. If one did not, resume it now so
+	// the cluster can settle, and say so loudly.
+	if err := h.sig.resumeAll(); err != nil {
+		return err
+	}
+
+	remaining := time.Until(h.submittedAt.Add(h.opt.deadline))
+	ok, err := waitFor(ctx, h.opt.poll, remaining, func() bool {
+		for _, p := range h.liveCoords() {
+			if rows, err := snapshot(dbPath(h.root, p.node)); err == nil && allTerminal(rows, h.submitted) {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
+		return err
+	}
+	h.terminalOK, h.terminalAfter = ok, time.Since(h.submittedAt)
+	if ok {
+		h.logf("every job terminal on at least one node, %.1fs after submission", h.terminalAfter.Seconds())
+	} else {
+		h.logf("deadline %s passed with jobs still not terminal", h.opt.deadline)
+	}
+
+	// Workers write their side-effect record before reporting, so wait until
+	// each is back polling before counting records and acknowledgments.
+	h.workersIdle, err = waitFor(ctx, h.opt.poll, h.opt.idleTimeout, func() bool {
+		for _, w := range h.liveWorkers() {
+			if !workerIdle(w) {
+				return false
+			}
+		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if h.workersIdle {
+		h.logf("every live worker is idle")
+	} else {
+		h.logf("WARNING: not every worker went idle within %s; records may still be in flight", h.opt.idleTimeout)
+	}
+
+	// Followers learn of the last commits on the leader's next append, so give
+	// them time to apply before comparing.
+	h.caughtUp, err = waitFor(ctx, h.opt.poll, h.opt.catchUp, func() bool {
+		live := h.liveCoords()
+		if len(live) == 0 {
+			return false
+		}
+		ref, err := snapshot(dbPath(h.root, live[0].node))
+		if err != nil {
+			return false
+		}
+		for _, p := range live[1:] {
+			rows, err := snapshot(dbPath(h.root, p.node))
+			if err != nil || !equalRows(ref, rows) {
+				return false
+			}
+		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if h.caughtUp {
+		h.logf("every live node's database matches")
+	} else {
+		h.logf("live nodes' databases still differ after %s", h.opt.catchUp)
+	}
+	return nil
+}
+
+// liveCoords returns coordinators that are running our binary and are not
+// held stopped by the harness.
+func (h *harness) liveCoords() []*proc {
+	var out []*proc
+	for _, p := range h.cl.coords {
+		if alive(p) && !h.sig.isStopped(p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (h *harness) liveWorkers() []*proc {
+	var out []*proc
+	for _, w := range h.cl.workers {
+		if alive(w) && !h.sig.isStopped(w) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// cleanup resumes anything the harness stopped, then stops the cluster it
+// started (unless --keep). It never touches a cluster it did not start.
+func (h *harness) cleanup() error {
+	var errs []error
+	if err := h.sig.resumeAll(); err != nil {
+		errs = append(errs, err)
+	}
+	if !h.started {
+		return errors.Join(errs...)
+	}
+	if h.opt.keep {
+		h.logf("--keep: leaving the cluster running; stop it with ./stop-system.sh")
+		return errors.Join(errs...)
+	}
+	if _, err := os.Stat(filepath.Join(h.root, ".pids")); err != nil {
+		// start-system.sh failed before recording anything.
+		return errors.Join(errs...)
+	}
+	h.logf("stopping the cluster with stop-system.sh")
+	cmd := exec.Command(filepath.Join(h.root, "stop-system.sh"))
+	cmd.Dir = h.root
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		errs = append(errs, fmt.Errorf("stop-system.sh: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+// rel shortens a path under the repository root for display.
+func (h *harness) rel(path string) string {
+	if r, err := filepath.Rel(h.root, path); err == nil && !strings.HasPrefix(r, "..") {
+		return r
+	}
+	return path
+}

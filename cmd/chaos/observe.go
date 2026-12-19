@@ -1,0 +1,158 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite" // register "sqlite" driver
+
+	pb "job-queue/proto"
+)
+
+// Worker log patterns. Every worker line starts with "[<worker-id>] ".
+var (
+	workerIDRe = regexp.MustCompile(`^\[([0-9a-f]{8})\] `)
+	ackRe      = regexp.MustCompile(`worker: coordinator acknowledged completion id=(\S+)`)
+)
+
+// readLines returns a log file's lines; a missing file reads as empty.
+func readLines(path string) []string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	b = bytes.TrimRight(b, "\n")
+	if len(b) == 0 {
+		return nil
+	}
+	return strings.Split(string(b), "\n")
+}
+
+// workerID returns the 8-hex-digit id a worker prints as its log prefix.
+func workerID(p *proc) string {
+	for _, l := range readLines(p.log) {
+		if m := workerIDRe.FindStringSubmatch(l); m != nil {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+// workerIdle reports whether a worker's latest log line says it found no job:
+// it is back in its poll loop, so it has finished executing and reporting.
+func workerIdle(p *proc) bool {
+	lines := readLines(p.log)
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], "worker:") {
+			return strings.Contains(lines[i], "worker: no job available")
+		}
+	}
+	return false
+}
+
+// row is one row of a node's jobs table.
+type row struct {
+	ID         string
+	Payload    []byte
+	Status     pb.JobStatus
+	RetryCount int32
+	RunAfter   int64
+}
+
+func (r row) String() string {
+	return fmt.Sprintf("%s payload=%q status=%s retry_count=%d run_after=%d",
+		r.ID, r.Payload, r.Status, r.RetryCount, r.RunAfter)
+}
+
+// snapshot reads every row of one node's database, sorted by job id.
+func snapshot(path string) ([]row, error) {
+	db, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro&_pragma=busy_timeout(5000)", path))
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+
+	rows, err := db.Query(`SELECT id, payload, status, retry_count, run_after FROM jobs ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []row
+	for rows.Next() {
+		var r row
+		var status int32
+		if err := rows.Scan(&r.ID, &r.Payload, &status, &r.RetryCount, &r.RunAfter); err != nil {
+			return nil, err
+		}
+		r.Status = pb.JobStatus(status)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func dbPath(root, node string) string {
+	return root + "/data/" + node + "/jobs.db"
+}
+
+// isTerminal is the harness's definition of done. FAILED is not terminal: it
+// means "failed, will be retried".
+func isTerminal(s pb.JobStatus) bool {
+	return s == pb.JobStatus_COMPLETED || s == pb.JobStatus_PERMANENTLY_FAILED
+}
+
+// allTerminal reports whether every submitted job is terminal in rows.
+func allTerminal(rows []row, submitted []string) bool {
+	byID := make(map[string]pb.JobStatus, len(rows))
+	for _, r := range rows {
+		byID[r.ID] = r.Status
+	}
+	for _, id := range submitted {
+		s, ok := byID[id]
+		if !ok || !isTerminal(s) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalRows(a, b []row) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || !bytes.Equal(a[i].Payload, b[i].Payload) ||
+			a[i].Status != b[i].Status || a[i].RetryCount != b[i].RetryCount ||
+			a[i].RunAfter != b[i].RunAfter {
+			return false
+		}
+	}
+	return true
+}
+
+// waitFor polls cond every interval until it returns true, the timeout
+// passes, or ctx is cancelled. It reports whether cond became true.
+func waitFor(ctx context.Context, interval, timeout time.Duration, cond func() bool) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		if cond() {
+			return true, nil
+		}
+		if time.Now().After(deadline) {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
