@@ -2,6 +2,10 @@
 #
 # start-system.sh [N_WORKERS]
 #
+# Environment:
+#   WORKER_FLAGS  extra flags passed to every worker, split on whitespace, e.g.
+#                 WORKER_FLAGS="--failure-rate 0 --work-min 4s --work-max 6s"
+#
 # Starts a 3-node coordinator cluster plus N workers pointed at all three, and
 # records every PID we spawn to .pids so stop-system.sh can kill exactly those
 # processes. Quorum is fixed at 3 nodes (majority of 2 survives 1 failure) —
@@ -17,6 +21,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 WORKERS="${1:-3}"
+# Word-split WORKER_FLAGS into an array. Flag values must not contain spaces.
+WORKER_ARGS=()
+read -r -a WORKER_ARGS <<< "${WORKER_FLAGS:-}"
 PIDFILE="$ROOT/.pids"
 LOGDIR="$ROOT/logs"
 BINDIR="$ROOT/bin"
@@ -97,9 +104,11 @@ else
   echo "start-system: WARNING — no leader observed within 10s; check $LOGDIR/coordinator-*.log" >&2
 fi
 
-echo "start-system: starting $WORKERS worker(s)..."
+echo "start-system: starting $WORKERS worker(s)${WORKER_FLAGS:+ with flags: $WORKER_FLAGS}..."
 for i in $(seq 1 "$WORKERS"); do
-  "$BINDIR/worker" --coordinators "$COORDINATORS" > "$LOGDIR/worker-$i.log" 2>&1 &
+  # ${arr[@]+...} keeps an empty array from tripping `set -u` on bash 3.2.
+  "$BINDIR/worker" --coordinators "$COORDINATORS" ${WORKER_ARGS[@]+"${WORKER_ARGS[@]}"} \
+    > "$LOGDIR/worker-$i.log" 2>&1 &
   WPID=$!
   echo "worker $WPID" >> "$PIDFILE"
   echo "  worker $i      pid=$WPID  log=$LOGDIR/worker-$i.log"

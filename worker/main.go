@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"job-queue/internal/client"
+	"job-queue/internal/effects"
 	pb "job-queue/proto"
 
 	"github.com/google/uuid"
@@ -27,9 +28,6 @@ import (
 
 const (
 	idleWait          = 2 * time.Second
-	minWorkDuration   = 1 * time.Second
-	maxWorkDuration   = 3 * time.Second
-	failureRate       = 0.10 // 10 % chance a job fails
 	heartbeatInterval = 2 * time.Second
 
 	// completionTimeout bounds how long the worker keeps trying to report an
@@ -40,13 +38,49 @@ const (
 
 var errQueueEmpty = errors.New("queue empty")
 
+// config holds the knobs that shape a simulated job. Defaults match the
+// values the worker has always used; the chaos harness overrides them.
+type config struct {
+	workerID    string
+	failureRate float64
+	workMin     time.Duration
+	workMax     time.Duration
+	effects     *effects.Writer
+}
+
 func main() {
 	coordinators := flag.String("coordinators", "127.0.0.1:50051,127.0.0.1:50052,127.0.0.1:50053",
 		"comma-separated coordinator gRPC addresses; any one is enough to find the leader")
+	failureRate := flag.Float64("failure-rate", 0.10, "probability in [0,1] that a simulated job fails")
+	workMin := flag.Duration("work-min", 1*time.Second, "shortest simulated job duration")
+	workMax := flag.Duration("work-max", 3*time.Second, "longest simulated job duration")
+	effectsDir := flag.String("effects-dir", "data/effects",
+		"directory for this worker's side-effect records (<worker-id>.jsonl)")
 	flag.Parse()
 
 	workerID := uuid.NewString()[:8]
 	log.SetPrefix(fmt.Sprintf("[%s] ", workerID))
+
+	if *failureRate < 0 || *failureRate > 1 {
+		log.Fatalf("worker: --failure-rate must be in [0,1], got %v", *failureRate)
+	}
+	if *workMin < 0 || *workMax < *workMin {
+		log.Fatalf("worker: need 0 <= --work-min <= --work-max, got %s and %s", *workMin, *workMax)
+	}
+
+	ew, err := effects.Open(*effectsDir, workerID)
+	if err != nil {
+		log.Fatalf("worker: %v", err)
+	}
+	defer ew.Close()
+
+	cfg := config{
+		workerID:    workerID,
+		failureRate: *failureRate,
+		workMin:     *workMin,
+		workMax:     *workMax,
+		effects:     ew,
+	}
 
 	addrs := splitAddrs(*coordinators)
 	c, err := client.New(addrs)
@@ -55,6 +89,8 @@ func main() {
 	}
 	defer c.Close()
 	log.Printf("worker: coordinators %s", strings.Join(addrs, ", "))
+	log.Printf("worker: failure-rate=%v work=%s-%s effects=%s",
+		cfg.failureRate, cfg.workMin, cfg.workMax, effects.FileName(*effectsDir, workerID))
 
 	for {
 		job, err := poll(c)
@@ -65,7 +101,7 @@ func main() {
 			continue
 		}
 
-		execute(c, job)
+		execute(c, cfg, job)
 	}
 }
 
@@ -102,9 +138,10 @@ func poll(c *client.Client) (*pb.Job, error) {
 	return job, nil
 }
 
-// execute simulates running a job, then reports the outcome.
-func execute(c *client.Client, job *pb.Job) {
-	duration := workDuration()
+// execute simulates running a job, records the side effect, then reports the
+// outcome.
+func execute(c *client.Client, cfg config, job *pb.Job) {
+	duration := workDuration(cfg.workMin, cfg.workMax)
 	log.Printf("worker: executing job id=%s (simulated work for %s)", job.Id, duration.Round(time.Millisecond))
 
 	stopHeartbeat := make(chan struct{})
@@ -113,7 +150,34 @@ func execute(c *client.Client, job *pb.Job) {
 	time.Sleep(duration)
 	close(stopHeartbeat)
 
-	if rand.Float64() < failureRate {
+	failed := rand.Float64() < cfg.failureRate
+	outcome := effects.OutcomeSuccess
+	if failed {
+		outcome = effects.OutcomeFailure
+	}
+
+	// The side effect happens here: after the work, before the coordinator
+	// hears about it. Nothing checks whether this job's work was already done
+	// by someone else — that is the gap the chaos harness exposes.
+	rec := effects.Record{
+		JobID:       job.Id,
+		WorkerID:    cfg.workerID,
+		ExecutionID: uuid.NewString(),
+		Outcome:     outcome,
+		RetryCount:  job.RetryCount,
+		AtUnixNano:  time.Now().UnixNano(),
+	}
+	if err := cfg.effects.Append(rec); err != nil {
+		// Still report the outcome: the coordinator's view should not depend
+		// on the record. A missing record shows up in the harness's
+		// side-effect check, which is where it belongs.
+		log.Printf("worker: ERROR — side-effect record for job id=%s not written: %v", job.Id, err)
+	} else {
+		log.Printf("worker: side effect recorded job id=%s execution=%s outcome=%s retries=%d",
+			job.Id, rec.ExecutionID, rec.Outcome, rec.RetryCount)
+	}
+
+	if failed {
 		reason := "simulated random failure"
 		log.Printf("worker: job id=%s FAILED — reason: %s", job.Id, reason)
 		failJob(c, job.Id, reason)
@@ -192,10 +256,13 @@ func failJob(c *client.Client, id, reason string) {
 	log.Printf("worker: coordinator acknowledged failure id=%s", id)
 }
 
-// workDuration returns a random sleep between minWorkDuration and maxWorkDuration.
-func workDuration() time.Duration {
-	spread := maxWorkDuration - minWorkDuration
-	return minWorkDuration + time.Duration(rand.Int63n(int64(spread)))
+// workDuration returns a random sleep in [lo, hi), or lo when they are equal.
+func workDuration(lo, hi time.Duration) time.Duration {
+	spread := hi - lo
+	if spread <= 0 {
+		return lo
+	}
+	return lo + time.Duration(rand.Int63n(int64(spread)))
 }
 
 // isNotFound returns true when the gRPC error carries a NotFound status code.
