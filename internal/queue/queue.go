@@ -3,6 +3,7 @@ package queue
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -17,7 +18,19 @@ var (
 	ErrNoJobAvailable = errors.New("queue: no pending job available")
 	ErrJobNotFound    = errors.New("queue: job not found")
 	ErrBadTransition  = errors.New("queue: invalid status transition")
+
+	// ErrStaleAttempt rejects a report from a dispatch that is no longer the
+	// job's current one: the job has since been dispatched again, so the
+	// caller's lease is superseded. It is returned wrapped with the job's
+	// current attempt; match it with errors.Is.
+	ErrStaleAttempt = errors.New("queue: stale attempt")
 )
+
+// staleAttempt builds the ErrStaleAttempt error for a job. The message depends
+// only on replicated values, so every replica returns the same error.
+func staleAttempt(job *pb.Job, attempt int32) error {
+	return fmt.Errorf("%w: attempt %d superseded, job is on attempt %d", ErrStaleAttempt, attempt, job.Attempt)
+}
 
 // maxRetries is the number of retries allowed before a job is marked
 // PERMANENTLY_FAILED. A job may run at most maxRetries+1 times.
@@ -31,6 +44,13 @@ const maxRetries = 3
 // explicit unix timestamp (and, for enqueue, an explicit id), which is what the
 // FSM calls, and a convenience wrapper that reads the clock / generates an id
 // itself. Only a leader may call the wrappers, and only before proposing.
+//
+// Every job carries a fencing token, Attempt, incremented on each dispatch in
+// PollAt. Complete, FailAt and Heartbeat take the attempt the caller was
+// dispatched with and act only while the job is RUNNING on that same attempt,
+// so a worker whose job was reclaimed and handed to someone else can no longer
+// change it. The increment and the checks read only replicated job state, so
+// every replica agrees on them.
 //
 // heartbeats is NOT replicated. It is leader-local liveness state, deliberately
 // kept out of the Raft log and out of snapshots because heartbeats are
@@ -146,6 +166,12 @@ func (q *Queue) PollAt(now int64) (*pb.Job, error) {
 		}
 
 		job.Status = pb.JobStatus_RUNNING
+		// Every dispatch is a new lease. The new token is derived from the
+		// replicated job alone (old attempt + 1), and every replica applies the
+		// same polls in the same order, so they all hand out the same number.
+		// The leader could not pick it before proposing anyway: which job this
+		// poll dispatches is only known here.
+		job.Attempt++
 		// Local wall clock, not `now`: the heartbeat map is unreplicated
 		// liveness state compared against time.Now() by StaleRunningJobs, and
 		// on a node replaying old log entries `now` would be far in the past.
@@ -180,15 +206,29 @@ func (q *Queue) HasEligible(now int64) bool {
 	return false
 }
 
-// Complete marks a RUNNING job as COMPLETED.
-// Returns ErrJobNotFound or ErrBadTransition when appropriate.
-func (q *Queue) Complete(id string) error {
+// Complete marks a RUNNING job as COMPLETED on behalf of the given attempt.
+//
+//   - A different attempt returns ErrStaleAttempt (wrapped), job unchanged.
+//   - The same attempt on a job that is already COMPLETED returns nil and
+//     changes nothing. Only this attempt's own completion could have set that
+//     state, so this is a retry after a lost response.
+//   - The same attempt on any other non-RUNNING job (for example PENDING after
+//     the watchdog reclaimed it) returns ErrBadTransition.
+//
+// It also returns ErrJobNotFound for an unknown id.
+func (q *Queue) Complete(id string, attempt int32) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	job, ok := q.jobs[id]
 	if !ok {
 		return ErrJobNotFound
+	}
+	if job.Attempt != attempt {
+		return staleAttempt(job, attempt)
+	}
+	if job.Status == pb.JobStatus_COMPLETED {
+		return nil
 	}
 	if job.Status != pb.JobStatus_RUNNING {
 		return ErrBadTransition
@@ -221,20 +261,30 @@ func (q *Queue) Get(id string) (*pb.Job, error) {
 // seconds (n = the new RetryCount) and is re-added to the scan order, since
 // Poll() only considers jobs present in that order.
 // Convenience wrapper — reads the clock. See FailAt.
-func (q *Queue) Fail(id, reason string) error {
-	return q.FailAt(id, reason, time.Now().Unix())
+func (q *Queue) Fail(id string, attempt int32, reason string) error {
+	return q.FailAt(id, attempt, reason, time.Now().Unix())
 }
 
 // FailAt is Fail against a caller-supplied unix timestamp, which becomes the
 // base for the backoff deadline. The timestamp must come from the leader so
 // every node computes the same RunAfter.
-func (q *Queue) FailAt(id, reason string, now int64) error {
+//
+// Like Complete, it acts only for the job's current attempt: a different
+// attempt returns ErrStaleAttempt (wrapped) and leaves the job unchanged, so a
+// reclaimed worker cannot push a job that is running elsewhere into backoff.
+// Unlike Complete there is no idempotent case: after a failure the job is
+// PENDING on the same attempt, which looks exactly like a job the watchdog
+// reclaimed, so a repeated FailJob gets ErrBadTransition.
+func (q *Queue) FailAt(id string, attempt int32, reason string, now int64) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	job, ok := q.jobs[id]
 	if !ok {
 		return ErrJobNotFound
+	}
+	if job.Attempt != attempt {
+		return staleAttempt(job, attempt)
 	}
 	if job.Status != pb.JobStatus_RUNNING {
 		return ErrBadTransition
@@ -256,14 +306,21 @@ func (q *Queue) FailAt(id, reason string, now int64) error {
 	return nil
 }
 
-// Heartbeat records that the RUNNING job id is still being worked on.
-func (q *Queue) Heartbeat(id string) error {
+// Heartbeat records that the RUNNING job id is still being worked on by the
+// given attempt. A heartbeat from any other attempt returns ErrStaleAttempt
+// (wrapped) and does not refresh the deadline: otherwise a reclaimed worker
+// could keep a re-dispatched job looking alive on behalf of the worker that
+// now holds it.
+func (q *Queue) Heartbeat(id string, attempt int32) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	job, ok := q.jobs[id]
 	if !ok {
 		return ErrJobNotFound
+	}
+	if job.Attempt != attempt {
+		return staleAttempt(job, attempt)
 	}
 	if job.Status != pb.JobStatus_RUNNING {
 		return ErrBadTransition
@@ -296,7 +353,9 @@ func (q *Queue) StaleRunningJobs(timeout time.Duration) []string {
 // RequeueStale returns a RUNNING job that missed its heartbeat deadline back
 // to PENDING so it is immediately eligible again. Unlike Fail, this does not
 // increment RetryCount — the job itself didn't fail, the worker running it
-// did (e.g. it crashed or lost connectivity).
+// did (e.g. it crashed or lost connectivity). Attempt is left alone too: the
+// reclaimed lease is dead because the job is no longer RUNNING, and the next
+// dispatch issues a new attempt.
 // Convenience wrapper — reads the clock. See RequeueStaleAt.
 func (q *Queue) RequeueStale(id string) error {
 	return q.RequeueStaleAt(id, time.Now().Unix())

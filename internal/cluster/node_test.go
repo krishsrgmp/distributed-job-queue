@@ -162,7 +162,7 @@ func TestSingleNodeClusterSurvivesRestart(t *testing.T) {
 		t.Fatalf("poll returned %v, want the first submitted job %s", polled, submittedID)
 	}
 
-	completeData, err := fsm.EncodeComplete(submittedID)
+	completeData, err := fsm.EncodeComplete(submittedID, polled.Attempt)
 	applyCmd(t, node, completeData, err)
 
 	before := queueRows(t, q)

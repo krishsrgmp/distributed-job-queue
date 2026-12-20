@@ -70,9 +70,9 @@ func (f *FSM) Queue() *queue.Queue { return f.q }
 // proposed the entry, via raft.ApplyFuture.Response(); followers discard it.
 // That is how PollJob gets its job back on the leader.
 //
-// Domain errors (ErrNoJobAvailable, ErrJobNotFound, ErrBadTransition) are
-// returned as values rather than treated as failures: they are deterministic
-// outcomes that every replica computes identically.
+// Domain errors (ErrNoJobAvailable, ErrJobNotFound, ErrBadTransition,
+// ErrStaleAttempt) are returned as values rather than treated as failures: they
+// are deterministic outcomes that every replica computes identically.
 func (f *FSM) Apply(l *raft.Log) any {
 	var cmd pb.Command
 	if err := proto.Unmarshal(l.Data, &cmd); err != nil {
@@ -121,8 +121,12 @@ func (f *FSM) applyPoll(cmd *pb.Command) any {
 	return job
 }
 
+// applyComplete and applyFail check the worker's attempt here, inside Apply,
+// against the replicated job, never as a pre-check on the leader. A requeue and
+// a fresh dispatch can commit between a pre-check and this entry, and then the
+// pre-check would have approved a lease that is already dead.
 func (f *FSM) applyComplete(cmd *pb.Command) any {
-	if err := f.q.Complete(cmd.Id); err != nil {
+	if err := f.q.Complete(cmd.Id, cmd.Attempt); err != nil {
 		return err
 	}
 	// Read the job back rather than persisting a hand-built one. The old
@@ -137,7 +141,7 @@ func (f *FSM) applyComplete(cmd *pb.Command) any {
 }
 
 func (f *FSM) applyFail(cmd *pb.Command) any {
-	if err := f.q.FailAt(cmd.Id, cmd.Reason, cmd.NowUnix); err != nil {
+	if err := f.q.FailAt(cmd.Id, cmd.Attempt, cmd.Reason, cmd.NowUnix); err != nil {
 		return err
 	}
 	job, err := f.q.Get(cmd.Id)

@@ -18,6 +18,14 @@ message Job {
   JobStatus status      = 3;
   int32     retry_count = 4;
   int64     run_after   = 5;
+
+  // attempt is the fencing token: 0 until the job is first dispatched, then
+  // incremented on every dispatch (PENDING -> RUNNING). A PollJobResponse is a
+  // lease on the pair (id, attempt), and CompleteJob, FailJob and
+  // SendHeartbeat must present the attempt they were given. Kept separate from
+  // retry_count, which counts failures and drives backoff, and which a
+  // heartbeat rescue does not touch.
+  int32     attempt     = 6;
 }
 
 message SubmitJobRequest {
@@ -35,21 +43,28 @@ message PollJobResponse {
   Job job = 1;
 }
 
+// The attempt on CompleteJob, FailJob and SendHeartbeat is the Job.attempt the
+// worker received from PollJob. The coordinator accepts the request only while
+// the job is RUNNING on that same attempt.
+
 message CompleteJobRequest {
-  string id = 1;
+  string id      = 1;
+  int32  attempt = 2;
 }
 
 message CompleteJobResponse {}
 
 message FailJobRequest {
-  string id     = 1;
-  string reason = 2;
+  string id      = 1;
+  string reason  = 2;
+  int32  attempt = 3;
 }
 
 message FailJobResponse {}
 
 message SendHeartbeatRequest {
-  string id = 1;
+  string id      = 1;
+  int32  attempt = 2;
 }
 
 message SendHeartbeatResponse {}

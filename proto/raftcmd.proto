@@ -49,6 +49,12 @@ message Command {
   // map, which is not replicated, so the decision travels as an explicit list
   // rather than being recomputed per node.
   repeated string ids = 7;
+
+  // CMD_COMPLETE and CMD_FAIL only: the attempt the reporting worker was
+  // dispatched with. This is an input from the worker, not something the
+  // leader resolves: Apply compares it with the replicated Job.attempt and
+  // rejects the command when they differ, identically on every replica.
+  int32 attempt = 8;
 }
 
 // QueueSnapshot is the full replicated state of the queue, written by

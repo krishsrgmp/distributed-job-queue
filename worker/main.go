@@ -145,7 +145,7 @@ func execute(c *client.Client, cfg config, job *pb.Job) {
 	log.Printf("worker: executing job id=%s (simulated work for %s)", job.Id, duration.Round(time.Millisecond))
 
 	stopHeartbeat := make(chan struct{})
-	go sendHeartbeats(c, job.Id, stopHeartbeat)
+	go sendHeartbeats(c, job.Id, job.Attempt, stopHeartbeat)
 
 	time.Sleep(duration)
 	close(stopHeartbeat)
@@ -180,12 +180,12 @@ func execute(c *client.Client, cfg config, job *pb.Job) {
 	if failed {
 		reason := "simulated random failure"
 		log.Printf("worker: job id=%s FAILED — reason: %s", job.Id, reason)
-		failJob(c, job.Id, reason)
+		failJob(c, job.Id, job.Attempt, reason)
 		return
 	}
 
 	log.Printf("worker: job id=%s completed successfully", job.Id)
-	completeJob(c, job.Id)
+	completeJob(c, job.Id, job.Attempt)
 }
 
 // sendHeartbeats notifies the leader that job id is still being worked on.
@@ -193,7 +193,7 @@ func execute(c *client.Client, cfg config, job *pb.Job) {
 // Heartbeats are deliberately best-effort. They are not replicated, so after a
 // failover the new leader has none — it grants every running job a fresh
 // window, and the next tick of this loop re-establishes liveness.
-func sendHeartbeats(c *client.Client, id string, stop <-chan struct{}) {
+func sendHeartbeats(c *client.Client, id string, attempt int32, stop <-chan struct{}) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
@@ -203,7 +203,7 @@ func sendHeartbeats(c *client.Client, id string, stop <-chan struct{}) {
 			return
 		case <-ticker.C:
 			err := c.Call(context.Background(), "SendHeartbeat", func(ctx context.Context, cl pb.JobQueueClient) error {
-				_, err := cl.SendHeartbeat(ctx, &pb.SendHeartbeatRequest{Id: id})
+				_, err := cl.SendHeartbeat(ctx, &pb.SendHeartbeatRequest{Id: id, Attempt: attempt})
 				return err
 			})
 			if err != nil {
@@ -214,12 +214,12 @@ func sendHeartbeats(c *client.Client, id string, stop <-chan struct{}) {
 }
 
 // completeJob reports success, retrying across leadership changes.
-func completeJob(c *client.Client, id string) {
+func completeJob(c *client.Client, id string, attempt int32) {
 	ctx, cancel := context.WithTimeout(context.Background(), completionTimeout)
 	defer cancel()
 
 	err := c.Call(ctx, "CompleteJob", func(ctx context.Context, cl pb.JobQueueClient) error {
-		_, err := cl.CompleteJob(ctx, &pb.CompleteJobRequest{Id: id})
+		_, err := cl.CompleteJob(ctx, &pb.CompleteJobRequest{Id: id, Attempt: attempt})
 		return err
 	})
 	if err != nil {
@@ -237,12 +237,12 @@ func completeJob(c *client.Client, id string) {
 }
 
 // failJob reports a failed attempt, retrying across leadership changes.
-func failJob(c *client.Client, id, reason string) {
+func failJob(c *client.Client, id string, attempt int32, reason string) {
 	ctx, cancel := context.WithTimeout(context.Background(), completionTimeout)
 	defer cancel()
 
 	err := c.Call(ctx, "FailJob", func(ctx context.Context, cl pb.JobQueueClient) error {
-		_, err := cl.FailJob(ctx, &pb.FailJobRequest{Id: id, Reason: reason})
+		_, err := cl.FailJob(ctx, &pb.FailJobRequest{Id: id, Reason: reason, Attempt: attempt})
 		return err
 	})
 	if err != nil {

@@ -17,10 +17,19 @@ CREATE TABLE IF NOT EXISTS jobs (
     payload     BLOB    NOT NULL,
     status      INTEGER NOT NULL DEFAULT 0,
     retry_count INTEGER NOT NULL DEFAULT 0,
-    run_after   INTEGER NOT NULL DEFAULT 0
+    run_after   INTEGER NOT NULL DEFAULT 0,
+    attempt     INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
 `
+
+// addedColumns are columns added to the jobs table after it was first created.
+// CREATE TABLE IF NOT EXISTS does nothing to a table that already exists, so
+// Open adds any of these an older database is missing. Each definition must
+// carry a default, because the existing rows need a value.
+var addedColumns = []struct{ name, def string }{
+	{"attempt", "INTEGER NOT NULL DEFAULT 0"},
+}
 
 // maxOpenConns bounds the connection pool. WAL mode allows one writer
 // alongside many readers; this leaves headroom for concurrent readers without
@@ -58,10 +67,50 @@ func Open(path string) (*Store, error) {
 	db.SetMaxOpenConns(maxOpenConns)
 
 	if _, err := db.Exec(schema); err != nil {
+		db.Close()
 		return nil, fmt.Errorf("store: apply schema: %w", err)
+	}
+	for _, c := range addedColumns {
+		if err := ensureColumn(db, "jobs", c.name, c.def); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 
 	return &Store{db: db}, nil
+}
+
+// ensureColumn adds column name to table if it is not there yet. table, name
+// and def come from constants in this file, never from input, which is why
+// building the statement by concatenation is safe.
+//
+// The database is a mirror of the Raft log, so the migration only has to make
+// an old file writable again: replay or a snapshot restore then rewrites every
+// row with real values.
+func ensureColumn(db *sql.DB, table, name, def string) error {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return fmt.Errorf("store: read columns of %s: %w", table, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var col string
+		if err := rows.Scan(&col); err != nil {
+			return fmt.Errorf("store: read columns of %s: %w", table, err)
+		}
+		if col == name {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("store: read columns of %s: %w", table, err)
+	}
+	rows.Close()
+
+	if _, err := db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + name + ` ` + def); err != nil {
+		return fmt.Errorf("store: add column %s.%s: %w", table, name, err)
+	}
+	return nil
 }
 
 // Close releases the underlying database connection.
@@ -73,21 +122,21 @@ func (s *Store) Close() error {
 // ignored (useful when replaying an in-memory queue after a restart).
 func (s *Store) Save(job *pb.Job) error {
 	const q = `
-		INSERT OR IGNORE INTO jobs (id, payload, status, retry_count, run_after)
-		VALUES (?, ?, ?, ?, ?)`
+		INSERT OR IGNORE INTO jobs (id, payload, status, retry_count, run_after, attempt)
+		VALUES (?, ?, ?, ?, ?, ?)`
 
-	if _, err := s.db.Exec(q, job.Id, job.Payload, int32(job.Status), job.RetryCount, job.RunAfter); err != nil {
+	if _, err := s.db.Exec(q, job.Id, job.Payload, int32(job.Status), job.RetryCount, job.RunAfter, job.Attempt); err != nil {
 		return fmt.Errorf("store: save job %q: %w", job.Id, err)
 	}
 	return nil
 }
 
-// UpdateStatus writes the current status, retry_count, and run_after for an
-// existing job.
+// UpdateStatus writes the current status, retry_count, run_after and attempt
+// for an existing job.
 func (s *Store) UpdateStatus(job *pb.Job) error {
-	const q = `UPDATE jobs SET status = ?, retry_count = ?, run_after = ? WHERE id = ?`
+	const q = `UPDATE jobs SET status = ?, retry_count = ?, run_after = ?, attempt = ? WHERE id = ?`
 
-	res, err := s.db.Exec(q, int32(job.Status), job.RetryCount, job.RunAfter, job.Id)
+	res, err := s.db.Exec(q, int32(job.Status), job.RetryCount, job.RunAfter, job.Attempt, job.Id)
 	if err != nil {
 		return fmt.Errorf("store: update job %q: %w", job.Id, err)
 	}
@@ -116,8 +165,8 @@ func (s *Store) ReplaceAll(jobs []*pb.Job) error {
 	}
 
 	const q = `
-		INSERT INTO jobs (id, payload, status, retry_count, run_after)
-		VALUES (?, ?, ?, ?, ?)`
+		INSERT INTO jobs (id, payload, status, retry_count, run_after, attempt)
+		VALUES (?, ?, ?, ?, ?, ?)`
 	stmt, err := tx.Prepare(q)
 	if err != nil {
 		return fmt.Errorf("store: replace all: prepare: %w", err)
@@ -125,7 +174,7 @@ func (s *Store) ReplaceAll(jobs []*pb.Job) error {
 	defer stmt.Close()
 
 	for _, job := range jobs {
-		if _, err := stmt.Exec(job.Id, job.Payload, int32(job.Status), job.RetryCount, job.RunAfter); err != nil {
+		if _, err := stmt.Exec(job.Id, job.Payload, int32(job.Status), job.RetryCount, job.RunAfter, job.Attempt); err != nil {
 			return fmt.Errorf("store: replace all: insert %q: %w", job.Id, err)
 		}
 	}
@@ -138,7 +187,7 @@ func (s *Store) ReplaceAll(jobs []*pb.Job) error {
 
 // GetByID fetches a single job. Returns (nil, nil) when not found.
 func (s *Store) GetByID(id string) (*pb.Job, error) {
-	const q = `SELECT id, payload, status, retry_count, run_after FROM jobs WHERE id = ?`
+	const q = `SELECT id, payload, status, retry_count, run_after, attempt FROM jobs WHERE id = ?`
 
 	row := s.db.QueryRow(q, id)
 	job, err := scanJob(row)
@@ -155,7 +204,7 @@ func (s *Store) GetByID(id string) (*pb.Job, error) {
 // ordered by rowid so the original insertion order is preserved.
 func (s *Store) GetUnfinished() ([]*pb.Job, error) {
 	const q = `
-		SELECT id, payload, status, retry_count, run_after
+		SELECT id, payload, status, retry_count, run_after, attempt
 		FROM   jobs
 		WHERE  status IN (?, ?)
 		ORDER  BY rowid`
@@ -190,7 +239,7 @@ func scanJob(s scanner) (*pb.Job, error) {
 		j      pb.Job
 		status int32
 	)
-	if err := s.Scan(&j.Id, &j.Payload, &status, &j.RetryCount, &j.RunAfter); err != nil {
+	if err := s.Scan(&j.Id, &j.Payload, &status, &j.RetryCount, &j.RunAfter, &j.Attempt); err != nil {
 		return nil, err
 	}
 	j.Status = pb.JobStatus(status)

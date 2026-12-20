@@ -46,22 +46,27 @@ func EncodePoll() ([]byte, error) {
 	})
 }
 
-func EncodeComplete(id string) ([]byte, error) {
+// EncodeComplete builds a complete command. attempt is the worker's fencing
+// token, passed through as given: Apply decides whether it is current.
+func EncodeComplete(id string, attempt int32) ([]byte, error) {
 	return encode(&pb.Command{
 		Type:    pb.CommandType_CMD_COMPLETE,
 		NowUnix: time.Now().Unix(),
 		Id:      id,
+		Attempt: attempt,
 	})
 }
 
 // EncodeFail builds a fail command. now_unix becomes the base for the
-// exponential backoff deadline.
-func EncodeFail(id, reason string) ([]byte, error) {
+// exponential backoff deadline; attempt is passed through as for
+// EncodeComplete.
+func EncodeFail(id string, attempt int32, reason string) ([]byte, error) {
 	return encode(&pb.Command{
 		Type:    pb.CommandType_CMD_FAIL,
 		NowUnix: time.Now().Unix(),
 		Id:      id,
 		Reason:  reason,
+		Attempt: attempt,
 	})
 }
 

@@ -67,7 +67,7 @@ func dumpDB(t *testing.T, path string) []string {
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`SELECT id, status, retry_count, run_after FROM jobs ORDER BY id`)
+	rows, err := db.Query(`SELECT id, status, retry_count, run_after, attempt FROM jobs ORDER BY id`)
 	if err != nil {
 		t.Fatalf("query %s: %v", path, err)
 	}
@@ -76,13 +76,13 @@ func dumpDB(t *testing.T, path string) []string {
 	var out []string
 	for rows.Next() {
 		var (
-			id                      string
-			status, retry, runAfter int64
+			id                               string
+			status, retry, runAfter, attempt int64
 		)
-		if err := rows.Scan(&id, &status, &retry, &runAfter); err != nil {
+		if err := rows.Scan(&id, &status, &retry, &runAfter, &attempt); err != nil {
 			t.Fatalf("scan: %v", err)
 		}
-		out = append(out, fmt.Sprintf("%s status=%d retry=%d run_after=%d", id, status, retry, runAfter))
+		out = append(out, fmt.Sprintf("%s status=%d retry=%d run_after=%d attempt=%d", id, status, retry, runAfter, attempt))
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("rows: %v", err)
@@ -90,13 +90,20 @@ func dumpDB(t *testing.T, path string) []string {
 	return out
 }
 
+// dbLine renders an in-memory job the way dumpDB renders its row, so the two
+// can be compared line by line.
+func dbLine(j *pb.Job) string {
+	return fmt.Sprintf("%s status=%d retry=%d run_after=%d attempt=%d",
+		j.Id, int32(j.Status), j.RetryCount, j.RunAfter, j.Attempt)
+}
+
 func dumpQueue(t *testing.T, f *FSM) []string {
 	t.Helper()
 	jobs, order := f.q.Export()
 	out := make([]string, 0, len(jobs)+1)
 	for _, j := range jobs {
-		out = append(out, fmt.Sprintf("%s status=%v retry=%d run_after=%d payload=%s",
-			j.Id, j.Status, j.RetryCount, j.RunAfter, j.Payload))
+		out = append(out, fmt.Sprintf("%s status=%v retry=%d run_after=%d attempt=%d payload=%s",
+			j.Id, j.Status, j.RetryCount, j.RunAfter, j.Attempt, j.Payload))
 	}
 	out = append(out, "order="+strings.Join(order, ","))
 	return out
@@ -111,10 +118,10 @@ func mixedLog(t *testing.T) [][]byte {
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_SUBMIT, NowUnix: base, Id: "job-b", Payload: []byte("b"), RunAfter: base + 100}),
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_SUBMIT, NowUnix: base, Id: "job-c", Payload: []byte("c")}),
 
-		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base}),                              // → job-a
-		cmd(t, &pb.Command{Type: pb.CommandType_CMD_FAIL, NowUnix: base, Id: "job-a", Reason: "boom"}), // retry 1, backoff to base+2
-		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base}),                              // → job-c
-		cmd(t, &pb.Command{Type: pb.CommandType_CMD_COMPLETE, NowUnix: base, Id: "job-c"}),
+		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base}),                                          // → job-a
+		cmd(t, &pb.Command{Type: pb.CommandType_CMD_FAIL, NowUnix: base, Id: "job-a", Attempt: 1, Reason: "boom"}), // retry 1, backoff to base+2
+		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base}),                                          // → job-c
+		cmd(t, &pb.Command{Type: pb.CommandType_CMD_COMPLETE, NowUnix: base, Id: "job-c", Attempt: 1}),
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base}),     // → nothing eligible
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base + 5}), // → job-a again
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_REQUEUE_STALE, NowUnix: base + 6, Ids: []string{"job-a", "job-c"}}),
@@ -160,7 +167,7 @@ func TestDatabaseMatchesFSMAfterApply(t *testing.T) {
 	jobs, _ := f.q.Export()
 	want := make([]string, 0, len(jobs))
 	for _, j := range jobs {
-		want = append(want, fmt.Sprintf("%s status=%d retry=%d run_after=%d", j.Id, int32(j.Status), j.RetryCount, j.RunAfter))
+		want = append(want, dbLine(j))
 	}
 
 	if diff := diffLines(want, dumpDB(t, dbPath)); diff != "" {
@@ -175,7 +182,7 @@ func TestApplyNeverReadsTheLocalClock(t *testing.T) {
 	entries := [][]byte{
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_SUBMIT, NowUnix: base, Id: "job-a", Payload: []byte("a")}),
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base}),
-		cmd(t, &pb.Command{Type: pb.CommandType_CMD_FAIL, NowUnix: base, Id: "job-a", Reason: "boom"}),
+		cmd(t, &pb.Command{Type: pb.CommandType_CMD_FAIL, NowUnix: base, Id: "job-a", Attempt: 1, Reason: "boom"}),
 	}
 
 	f1, _ := newFSM(t)
@@ -246,7 +253,7 @@ func TestRestoreRebuildsQueueAndDatabase(t *testing.T) {
 	jobs, _ := target.q.Export()
 	want := make([]string, 0, len(jobs))
 	for _, j := range jobs {
-		want = append(want, fmt.Sprintf("%s status=%d retry=%d run_after=%d", j.Id, int32(j.Status), j.RetryCount, j.RunAfter))
+		want = append(want, dbLine(j))
 	}
 	if diff := diffLines(want, dumpDB(t, targetDB)); diff != "" {
 		t.Fatalf("restored database does not match restored FSM:\n%s", diff)
@@ -281,7 +288,7 @@ func TestReplayAgainstAnExistingDatabaseConverges(t *testing.T) {
 	jobs, _ := replayed.q.Export()
 	want := make([]string, 0, len(jobs))
 	for _, j := range jobs {
-		want = append(want, fmt.Sprintf("%s status=%d retry=%d run_after=%d", j.Id, int32(j.Status), j.RetryCount, j.RunAfter))
+		want = append(want, dbLine(j))
 	}
 	if diff := diffLines(want, dumpDB(t, path)); diff != "" {
 		t.Fatalf("database and FSM disagree after replay:\n%s", diff)
@@ -302,9 +309,9 @@ func TestCompletePersistsRealJobNotZeroValue(t *testing.T) {
 	applyAll(f, [][]byte{
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_SUBMIT, NowUnix: base, Id: "job-a", Payload: []byte("a")}),
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base}),
-		cmd(t, &pb.Command{Type: pb.CommandType_CMD_FAIL, NowUnix: base, Id: "job-a", Reason: "boom"}), // retry_count → 1
+		cmd(t, &pb.Command{Type: pb.CommandType_CMD_FAIL, NowUnix: base, Id: "job-a", Attempt: 1, Reason: "boom"}), // retry_count → 1
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base + 10}),
-		cmd(t, &pb.Command{Type: pb.CommandType_CMD_COMPLETE, NowUnix: base + 10, Id: "job-a"}),
+		cmd(t, &pb.Command{Type: pb.CommandType_CMD_COMPLETE, NowUnix: base + 10, Id: "job-a", Attempt: 2}),
 	})
 
 	rows := dumpDB(t, dbPath)
@@ -384,7 +391,7 @@ func TestRequeueStaleSkipsJobsThatAlreadyMoved(t *testing.T) {
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_SUBMIT, NowUnix: base, Id: "job-b", Payload: []byte("b")}),
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base}), // job-a → RUNNING
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_POLL, NowUnix: base}), // job-b → RUNNING
-		cmd(t, &pb.Command{Type: pb.CommandType_CMD_COMPLETE, NowUnix: base, Id: "job-b"}),
+		cmd(t, &pb.Command{Type: pb.CommandType_CMD_COMPLETE, NowUnix: base, Id: "job-b", Attempt: 1}),
 		cmd(t, &pb.Command{Type: pb.CommandType_CMD_REQUEUE_STALE, NowUnix: base + 20,
 			Ids: []string{"job-a", "job-b", "job-missing"}}),
 	})
@@ -468,8 +475,8 @@ func TestEncodersStampIdAndClock(t *testing.T) {
 
 	for name, encode := range map[string]func() ([]byte, error){
 		"poll":     EncodePoll,
-		"complete": func() ([]byte, error) { return EncodeComplete("x") },
-		"fail":     func() ([]byte, error) { return EncodeFail("x", "r") },
+		"complete": func() ([]byte, error) { return EncodeComplete("x", 1) },
+		"fail":     func() ([]byte, error) { return EncodeFail("x", 1, "r") },
 		"requeue":  func() ([]byte, error) { return EncodeRequeueStale([]string{"x"}) },
 	} {
 		data, err := encode()

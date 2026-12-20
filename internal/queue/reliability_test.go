@@ -21,7 +21,7 @@ func TestFailBackoffThenPermanentFailure(t *testing.T) {
 		}
 
 		before := time.Now().Unix()
-		if err := q.Fail(job.Id, "boom"); err != nil {
+		if err := q.Fail(job.Id, got.Attempt, "boom"); err != nil {
 			t.Fatalf("attempt %d: Fail: %v", i, err)
 		}
 
@@ -53,7 +53,7 @@ func TestFailBackoffThenPermanentFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("final Poll: %v", err)
 	}
-	if err := q.Fail(got.Id, "boom again"); err != nil {
+	if err := q.Fail(got.Id, got.Attempt, "boom again"); err != nil {
 		t.Fatalf("final Fail: %v", err)
 	}
 	cur, _ := q.Get(job.Id)
@@ -106,7 +106,7 @@ func TestHeartbeatAndStaleRequeue(t *testing.T) {
 	}
 
 	// Fresh heartbeat: not stale.
-	if err := q.Heartbeat(job.Id); err != nil {
+	if err := q.Heartbeat(job.Id, got.Attempt); err != nil {
 		t.Fatalf("Heartbeat: %v", err)
 	}
 	if stale := q.StaleRunningJobs(10 * time.Millisecond); len(stale) != 0 {

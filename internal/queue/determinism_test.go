@@ -35,14 +35,14 @@ func TestSameCommandsSameTimestampsProduceSameState(t *testing.T) {
 		if _, err := q.PollAt(base); err != nil {
 			t.Fatalf("PollAt: %v", err)
 		}
-		if err := q.FailAt("id-a", "boom", base); err != nil {
+		if err := q.FailAt("id-a", 1, "boom", base); err != nil {
 			t.Fatalf("FailAt: %v", err)
 		}
 		got, err := q.PollAt(base)
 		if err != nil {
 			t.Fatalf("second PollAt: %v", err)
 		}
-		if err := q.Complete(got.Id); err != nil {
+		if err := q.Complete(got.Id, got.Attempt); err != nil {
 			t.Fatalf("Complete: %v", err)
 		}
 	}
@@ -109,7 +109,7 @@ func TestFailAtDerivesBackoffFromSuppliedClock(t *testing.T) {
 	if _, err := q.PollAt(base); err != nil {
 		t.Fatalf("PollAt: %v", err)
 	}
-	if err := q.FailAt("id-a", "boom", base); err != nil {
+	if err := q.FailAt("id-a", 1, "boom", base); err != nil {
 		t.Fatalf("FailAt: %v", err)
 	}
 

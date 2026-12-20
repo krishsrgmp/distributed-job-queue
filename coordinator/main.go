@@ -192,7 +192,7 @@ func (s *server) CompleteJob(_ context.Context, req *pb.CompleteJobRequest) (*pb
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
 
-	data, err := fsm.EncodeComplete(req.Id)
+	data, err := fsm.EncodeComplete(req.Id, req.Attempt)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
@@ -210,7 +210,7 @@ func (s *server) FailJob(_ context.Context, req *pb.FailJobRequest) (*pb.FailJob
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
 
-	data, err := fsm.EncodeFail(req.Id, req.Reason)
+	data, err := fsm.EncodeFail(req.Id, req.Attempt, req.Reason)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
@@ -237,7 +237,7 @@ func (s *server) SendHeartbeat(_ context.Context, req *pb.SendHeartbeatRequest) 
 		return nil, s.notLeaderErr()
 	}
 
-	if err := s.q.Heartbeat(req.Id); err != nil {
+	if err := s.q.Heartbeat(req.Id, req.Attempt); err != nil {
 		return nil, grpcErrFromQueue(err, req.Id)
 	}
 	return &pb.SendHeartbeatResponse{}, nil

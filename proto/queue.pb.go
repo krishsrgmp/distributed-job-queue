@@ -77,12 +77,19 @@ func (JobStatus) EnumDescriptor() ([]byte, []int) {
 }
 
 type Job struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Payload       []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
-	Status        JobStatus              `protobuf:"varint,3,opt,name=status,proto3,enum=queue.JobStatus" json:"status,omitempty"`
-	RetryCount    int32                  `protobuf:"varint,4,opt,name=retry_count,json=retryCount,proto3" json:"retry_count,omitempty"`
-	RunAfter      int64                  `protobuf:"varint,5,opt,name=run_after,json=runAfter,proto3" json:"run_after,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	Id         string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Payload    []byte                 `protobuf:"bytes,2,opt,name=payload,proto3" json:"payload,omitempty"`
+	Status     JobStatus              `protobuf:"varint,3,opt,name=status,proto3,enum=queue.JobStatus" json:"status,omitempty"`
+	RetryCount int32                  `protobuf:"varint,4,opt,name=retry_count,json=retryCount,proto3" json:"retry_count,omitempty"`
+	RunAfter   int64                  `protobuf:"varint,5,opt,name=run_after,json=runAfter,proto3" json:"run_after,omitempty"`
+	// attempt is the fencing token: 0 until the job is first dispatched, then
+	// incremented on every dispatch (PENDING -> RUNNING). A PollJobResponse is a
+	// lease on the pair (id, attempt), and CompleteJob, FailJob and
+	// SendHeartbeat must present the attempt they were given. Kept separate from
+	// retry_count, which counts failures and drives backoff, and which a
+	// heartbeat rescue does not touch.
+	Attempt       int32 `protobuf:"varint,6,opt,name=attempt,proto3" json:"attempt,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -148,6 +155,13 @@ func (x *Job) GetRetryCount() int32 {
 func (x *Job) GetRunAfter() int64 {
 	if x != nil {
 		return x.RunAfter
+	}
+	return 0
+}
+
+func (x *Job) GetAttempt() int32 {
+	if x != nil {
+		return x.Attempt
 	}
 	return 0
 }
@@ -331,6 +345,7 @@ func (x *PollJobResponse) GetJob() *Job {
 type CompleteJobRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Attempt       int32                  `protobuf:"varint,2,opt,name=attempt,proto3" json:"attempt,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -370,6 +385,13 @@ func (x *CompleteJobRequest) GetId() string {
 		return x.Id
 	}
 	return ""
+}
+
+func (x *CompleteJobRequest) GetAttempt() int32 {
+	if x != nil {
+		return x.Attempt
+	}
+	return 0
 }
 
 type CompleteJobResponse struct {
@@ -412,6 +434,7 @@ type FailJobRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	Attempt       int32                  `protobuf:"varint,3,opt,name=attempt,proto3" json:"attempt,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -460,6 +483,13 @@ func (x *FailJobRequest) GetReason() string {
 	return ""
 }
 
+func (x *FailJobRequest) GetAttempt() int32 {
+	if x != nil {
+		return x.Attempt
+	}
+	return 0
+}
+
 type FailJobResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -499,6 +529,7 @@ func (*FailJobResponse) Descriptor() ([]byte, []int) {
 type SendHeartbeatRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Attempt       int32                  `protobuf:"varint,2,opt,name=attempt,proto3" json:"attempt,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -538,6 +569,13 @@ func (x *SendHeartbeatRequest) GetId() string {
 		return x.Id
 	}
 	return ""
+}
+
+func (x *SendHeartbeatRequest) GetAttempt() int32 {
+	if x != nil {
+		return x.Attempt
+	}
+	return 0
 }
 
 type SendHeartbeatResponse struct {
@@ -645,14 +683,15 @@ var File_proto_queue_proto protoreflect.FileDescriptor
 
 const file_proto_queue_proto_rawDesc = "" +
 	"\n" +
-	"\x11proto/queue.proto\x12\x05queue\"\x97\x01\n" +
+	"\x11proto/queue.proto\x12\x05queue\"\xb1\x01\n" +
 	"\x03Job\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12(\n" +
 	"\x06status\x18\x03 \x01(\x0e2\x10.queue.JobStatusR\x06status\x12\x1f\n" +
 	"\vretry_count\x18\x04 \x01(\x05R\n" +
 	"retryCount\x12\x1b\n" +
-	"\trun_after\x18\x05 \x01(\x03R\brunAfter\"I\n" +
+	"\trun_after\x18\x05 \x01(\x03R\brunAfter\x12\x18\n" +
+	"\aattempt\x18\x06 \x01(\x05R\aattempt\"I\n" +
 	"\x10SubmitJobRequest\x12\x18\n" +
 	"\apayload\x18\x01 \x01(\fR\apayload\x12\x1b\n" +
 	"\trun_after\x18\x02 \x01(\x03R\brunAfter\"#\n" +
@@ -661,16 +700,19 @@ const file_proto_queue_proto_rawDesc = "" +
 	"\x0ePollJobRequest\"/\n" +
 	"\x0fPollJobResponse\x12\x1c\n" +
 	"\x03job\x18\x01 \x01(\v2\n" +
-	".queue.JobR\x03job\"$\n" +
+	".queue.JobR\x03job\">\n" +
 	"\x12CompleteJobRequest\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\"\x15\n" +
-	"\x13CompleteJobResponse\"8\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
+	"\aattempt\x18\x02 \x01(\x05R\aattempt\"\x15\n" +
+	"\x13CompleteJobResponse\"R\n" +
 	"\x0eFailJobRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x11\n" +
-	"\x0fFailJobResponse\"&\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x18\n" +
+	"\aattempt\x18\x03 \x01(\x05R\aattempt\"\x11\n" +
+	"\x0fFailJobResponse\"@\n" +
 	"\x14SendHeartbeatRequest\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\"\x17\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
+	"\aattempt\x18\x02 \x01(\x05R\aattempt\"\x17\n" +
 	"\x15SendHeartbeatResponse\"I\n" +
 	"\tNotLeader\x12\x1b\n" +
 	"\tleader_id\x18\x01 \x01(\tR\bleaderId\x12\x1f\n" +
