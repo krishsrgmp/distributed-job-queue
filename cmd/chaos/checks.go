@@ -34,14 +34,19 @@ type ack struct {
 
 // state is everything the checks read, gathered once after settle.
 type state struct {
-	live      []*proc          // live coordinators
-	snaps     map[string][]row // node -> rows; only nodes that could be read
-	snapErrs  map[string]error
-	ref       []row // the first readable live node's rows: the status reference
-	refNode   string
-	records   []effects.Record
-	recordErr error
-	acks      []ack
+	live       []*proc          // live coordinators
+	snaps      map[string][]row // node -> rows; only nodes that could be read
+	snapErrs   map[string]error
+	ref        []row // the first readable live node's rows: the status reference
+	refNode    string
+	records    []effects.Record // per-execution records: one per run
+	recordErr  error
+	applied    []effects.Applied // the applied-effect store: at most one per job
+	appliedErr error
+	// execAttempt maps an execution id to the attempt it ran under, read from
+	// the worker logs, since the execution record itself carries no attempt.
+	execAttempt map[string]int32
+	acks        []ack
 }
 
 func (h *harness) gather() *state {
@@ -59,8 +64,18 @@ func (h *harness) gather() *state {
 		}
 	}
 	st.records, st.recordErr = effects.ReadDir(h.root + "/data/effects")
+	st.applied, st.appliedErr = effects.ReadApplied(h.root + "/data/effects")
+	st.execAttempt = map[string]int32{}
 	for _, w := range h.cl.workers {
+		running := map[string]int32{} // job id -> attempt of this worker's latest execution
 		for i, l := range readLines(w.log) {
+			if m := executeRe.FindStringSubmatch(l); m != nil {
+				n, _ := strconv.ParseInt(m[2], 10, 32)
+				running[m[1]] = int32(n)
+			}
+			if m := recordRe.FindStringSubmatch(l); m != nil {
+				st.execAttempt[m[2]] = running[m[1]]
+			}
 			if m := ackRe.FindStringSubmatch(l); m != nil {
 				a := ack{jobID: m[1], worker: w, line: i + 1}
 				if n, err := strconv.ParseInt(m[2], 10, 32); err == nil {
@@ -123,37 +138,46 @@ func (h *harness) printJobTable(st *state) {
 	for _, a := range st.acks {
 		acksBy[a.jobID] = append(acksBy[a.jobID], fmt.Sprintf("%s@a%d", h.workerLabel(a.worker), a.attempt))
 	}
-	succBy, failBy := map[string][]string{}, map[string]int{}
+	execsBy := map[string][]string{}
 	for _, r := range st.records {
-		if r.Outcome == effects.OutcomeSuccess {
-			succBy[r.JobID] = append(succBy[r.JobID], fmt.Sprintf("%s(retry=%d)", h.labelForID(r.WorkerID), r.RetryCount))
-		} else {
-			failBy[r.JobID]++
+		label := h.execLabel(st, r.WorkerID, r.ExecutionID)
+		if r.Outcome != effects.OutcomeSuccess {
+			label += "(" + r.Outcome + ")"
 		}
+		execsBy[r.JobID] = append(execsBy[r.JobID], label)
+	}
+	appliedBy := map[string][]string{}
+	for _, a := range st.applied {
+		appliedBy[a.JobID] = append(appliedBy[a.JobID], fmt.Sprintf("%s@a%d", h.labelForID(a.WorkerID), a.Attempt))
+	}
+	orNone := func(xs []string) string {
+		if len(xs) == 0 {
+			return "none"
+		}
+		return strings.Join(xs, ", ")
 	}
 
 	fmt.Println()
 	fmt.Printf("Jobs (status from %s):\n", st.refNode)
-	fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-30s  %s\n", "job", "status", "retry", "attempt", "completion acked to", "success records (failure records)")
+	fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-24s  %-24s  %s\n",
+		"job", "status", "retry", "attempt", "completion acked to", "effect applied by", "executions")
 	for _, id := range h.submitted {
 		r, ok := status[id]
 		s, retry, attempt := "MISSING", "-", "-"
 		if ok {
 			s, retry, attempt = r.Status.String(), fmt.Sprint(r.RetryCount), fmt.Sprint(r.Attempt)
 		}
-		recs := strings.Join(succBy[id], ", ")
-		if recs == "" {
-			recs = "none"
-		}
-		if n := failBy[id]; n > 0 {
-			recs += fmt.Sprintf(" (%d)", n)
-		}
-		acked := strings.Join(acksBy[id], ", ")
-		if acked == "" {
-			acked = "none"
-		}
-		fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-30s  %s\n", short(id), s, retry, attempt, acked, recs)
+		fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-24s  %-24s  %s\n", short(id), s, retry, attempt,
+			orNone(acksBy[id]), orNone(appliedBy[id]), orNone(execsBy[id]))
 	}
+}
+
+// execLabel names an execution by worker and attempt, e.g. "worker-1[606b4af3]@a1".
+func (h *harness) execLabel(st *state, workerID, executionID string) string {
+	if a, ok := st.execAttempt[executionID]; ok {
+		return fmt.Sprintf("%s@a%d", h.labelForID(workerID), a)
+	}
+	return h.labelForID(workerID) + "@a?"
 }
 
 // checkTerminal: every submitted job is COMPLETED or PERMANENTLY_FAILED on
@@ -275,26 +299,45 @@ func (h *harness) checkAcks(st *state) result {
 	return r
 }
 
-// checkEffects: each COMPLETED job has exactly one success record, and no job
-// that is not COMPLETED has any.
+// checkEffects: each COMPLETED job has exactly one applied effect in the
+// shared store, and every applied effect belongs to a job this run submitted
+// and to an execution that recorded itself.
+//
+// Executions and applied effects are reported separately, on purpose. The
+// work can run more than once (a reclaimed worker finishes late), and the
+// per-execution records show every run. What must not repeat is the effect:
+// "ran twice, applied once" passes. A job that ended PERMANENTLY_FAILED may
+// still have applied its effect (a run applied it and then lost its lease);
+// that is reported, not failed, because the guarantee does not exclude it.
 func (h *harness) checkEffects(st *state) result {
-	r := result{name: "exactly one successful side effect per completed job", pass: true}
+	r := result{name: "exactly one applied effect per completed job", pass: true}
 	if st.recordErr != nil {
 		r.pass = false
-		r.addf("cannot read side-effect records: %v", st.recordErr)
+		r.addf("cannot read execution records: %v", st.recordErr)
+		return r
+	}
+	if st.appliedErr != nil {
+		r.pass = false
+		r.addf("cannot read the applied-effect store: %v", st.appliedErr)
 		return r
 	}
 
-	succ := map[string][]effects.Record{}
+	execs := map[string][]effects.Record{}
+	recorded := map[string]bool{}
 	nFail := 0
 	for _, rec := range st.records {
-		if rec.Outcome == effects.OutcomeSuccess {
-			succ[rec.JobID] = append(succ[rec.JobID], rec)
-		} else {
+		execs[rec.JobID] = append(execs[rec.JobID], rec)
+		recorded[rec.ExecutionID] = true
+		if rec.Outcome != effects.OutcomeSuccess {
 			nFail++
 		}
 	}
-	r.addf("%d records: %d success, %d failure", len(st.records), len(st.records)-nFail, nFail)
+	applied := map[string][]effects.Applied{}
+	for _, a := range st.applied {
+		applied[a.JobID] = append(applied[a.JobID], a)
+	}
+	r.addf("%d executions recorded (%d success, %d failure); %d effects applied",
+		len(st.records), len(st.records)-nFail, nFail, len(st.applied))
 
 	submitted := map[string]bool{}
 	for _, id := range h.submitted {
@@ -305,34 +348,55 @@ func (h *harness) checkEffects(st *state) result {
 		status[row.ID] = row.Status
 	}
 
-	completed, exactlyOne := 0, 0
+	completed, exactlyOne, reran := 0, 0, 0
 	for _, id := range h.submitted {
-		recs := succ[id]
+		apps := applied[id]
 		isCompleted := status[id] == pb.JobStatus_COMPLETED
 		if isCompleted {
 			completed++
 		}
 		switch {
-		case isCompleted && len(recs) == 1:
+		case isCompleted && len(apps) == 1:
 			exactlyOne++
 		case isCompleted:
 			r.pass = false
-			r.addf("job %s is COMPLETED with %d success records:", id, len(recs))
-		case len(recs) > 0:
+			r.addf("job %s is COMPLETED with %d applied effects", id, len(apps))
+		case len(apps) > 1:
 			r.pass = false
-			r.addf("job %s is %s but has %d success records:", id, status[id], len(recs))
+			r.addf("job %s is %s with %d applied effects", id, status[id], len(apps))
+		case len(apps) == 1:
+			r.addf("note: job %s is %s but its effect was applied by %s; "+
+				"a job that did not complete may still have applied its effect",
+				short(id), status[id], h.execLabel(st, apps[0].WorkerID, apps[0].ExecutionID))
 		}
-		if len(recs) != 1 || !isCompleted {
-			for _, rec := range recs {
-				r.addf("  %s  %s execution=%s retry_count=%d", h.at(rec.AtUnixNano),
-					h.labelForID(rec.WorkerID), rec.ExecutionID, rec.RetryCount)
+		for _, a := range apps {
+			if !recorded[a.ExecutionID] {
+				r.pass = false
+				r.addf("job %s: effect applied by execution %s, which has no execution record", id, a.ExecutionID)
+			}
+		}
+
+		if len(execs[id]) > 1 {
+			reran++
+			r.addf("job %s ran %d times, %s:", id, len(execs[id]), timesApplied(len(apps)))
+			for _, rec := range execs[id] {
+				verdict := "effect not applied (already applied)"
+				switch {
+				case rec.Outcome != effects.OutcomeSuccess:
+					verdict = rec.Outcome + ", no effect"
+				case len(apps) > 0 && rec.ExecutionID == apps[0].ExecutionID:
+					verdict = "effect APPLIED"
+				}
+				r.addf("  %s  %s execution=%s  %s", h.at(rec.AtUnixNano),
+					h.execLabel(st, rec.WorkerID, rec.ExecutionID), rec.ExecutionID, verdict)
 			}
 		}
 	}
-	r.addf("%d of %d COMPLETED jobs have exactly one success record", exactlyOne, completed)
+	r.addf("%d of %d COMPLETED jobs have exactly one applied effect; %d job(s) ran more than once",
+		exactlyOne, completed, reran)
 
 	var strays []string
-	for id := range succ {
+	for id := range applied {
 		if !submitted[id] {
 			strays = append(strays, id)
 		}
@@ -340,9 +404,20 @@ func (h *harness) checkEffects(st *state) result {
 	sort.Strings(strays)
 	for _, id := range strays {
 		r.pass = false
-		r.addf("success record for a job this run did not submit: %s", id)
+		r.addf("applied effect for a job this run did not submit: %s", id)
 	}
 	return r
+}
+
+func timesApplied(n int) string {
+	switch n {
+	case 0:
+		return "never applied"
+	case 1:
+		return "applied once"
+	default:
+		return fmt.Sprintf("applied %d times", n)
+	}
 }
 
 // checkConsistent: every live node's jobs table holds the same rows, compared

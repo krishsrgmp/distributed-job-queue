@@ -45,7 +45,8 @@ type config struct {
 	failureRate float64
 	workMin     time.Duration
 	workMax     time.Duration
-	effects     *effects.Writer
+	effects     *effects.Writer       // per-execution records, one per run
+	applied     *effects.AppliedStore // the job's effect, at most one per job
 }
 
 func main() {
@@ -55,7 +56,7 @@ func main() {
 	workMin := flag.Duration("work-min", 1*time.Second, "shortest simulated job duration")
 	workMax := flag.Duration("work-max", 3*time.Second, "longest simulated job duration")
 	effectsDir := flag.String("effects-dir", "data/effects",
-		"directory for this worker's side-effect records (<worker-id>.jsonl)")
+		"directory for this worker's execution records (<worker-id>.jsonl) and the shared applied-effect store ("+effects.AppliedFile+")")
 	flag.Parse()
 
 	workerID := uuid.NewString()[:8]
@@ -74,12 +75,19 @@ func main() {
 	}
 	defer ew.Close()
 
+	as, err := effects.OpenApplied(*effectsDir)
+	if err != nil {
+		log.Fatalf("worker: %v", err)
+	}
+	defer as.Close()
+
 	cfg := config{
 		workerID:    workerID,
 		failureRate: *failureRate,
 		workMin:     *workMin,
 		workMax:     *workMax,
 		effects:     ew,
+		applied:     as,
 	}
 
 	addrs := splitAddrs(*coordinators)
@@ -183,9 +191,10 @@ func execute(c *client.Client, cfg config, job *pb.Job) {
 		outcome = effects.OutcomeFailure
 	}
 
-	// The side effect happens here: after the work, before the coordinator
-	// hears about it. Nothing checks whether this job's work was already done
-	// by someone else — that is the gap the chaos harness exposes.
+	// The per-execution record: one per run, after the work and before the
+	// coordinator hears about it. It is deliberately not deduplicated, so the
+	// harness can see every time the work ran. The job's actual effect is
+	// applied separately below, and that one is idempotent.
 	rec := effects.Record{
 		JobID:       job.Id,
 		WorkerID:    cfg.workerID,
@@ -209,6 +218,33 @@ func execute(c *client.Client, cfg config, job *pb.Job) {
 		log.Printf("worker: job id=%s FAILED — reason: %s", job.Id, reason)
 		failJob(c, job.Id, job.Attempt, reason)
 		return
+	}
+
+	// Apply the job's effect, first write wins. This runs even for a lease we
+	// may already have lost: it is safe, because a second write for the job is
+	// a no-op, and the coordinator fences our report separately.
+	//
+	// Completion is reported only once the effect is in the store, whether we
+	// wrote it or found it, so a COMPLETED job always has its effect. If the
+	// store can't be reached, report a failure instead: the job is retried,
+	// and the retry is harmless for the same reason.
+	winner, won, err := cfg.applied.Apply(effects.Applied{
+		JobID:       job.Id,
+		ExecutionID: rec.ExecutionID,
+		WorkerID:    cfg.workerID,
+		Attempt:     job.Attempt,
+		AtUnixNano:  time.Now().UnixNano(),
+	})
+	if err != nil {
+		log.Printf("worker: ERROR — effect for job id=%s attempt=%d not applied: %v", job.Id, job.Attempt, err)
+		failJob(c, job.Id, job.Attempt, fmt.Sprintf("effect store: %v", err))
+		return
+	}
+	if won {
+		log.Printf("worker: effect applied job id=%s attempt=%d execution=%s", job.Id, job.Attempt, rec.ExecutionID)
+	} else {
+		log.Printf("worker: effect already applied job id=%s by execution=%s (worker %s, attempt %d); not applied again",
+			job.Id, winner.ExecutionID, winner.WorkerID, winner.Attempt)
 	}
 
 	log.Printf("worker: job id=%s completed successfully", job.Id)

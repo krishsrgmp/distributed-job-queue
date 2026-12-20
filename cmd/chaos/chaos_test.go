@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -61,9 +62,10 @@ func TestFailedIsNotTerminal(t *testing.T) {
 	}
 }
 
-// The checks must fail on the exact shape the worker-pause scenario produces:
-// two acks, an ack credited to a superseded attempt, or two success records
-// for one COMPLETED job.
+// The checks must fail on the shapes the worker-pause scenario could produce
+// (two acks, an ack credited to a superseded attempt, a COMPLETED job without
+// exactly one applied effect) and pass on the one it should produce once the
+// fixes are in: two executions, one applied effect.
 func TestChecksDetectDuplicates(t *testing.T) {
 	w1 := &proc{role: "worker-1", log: "logs/worker-1.log"}
 	w2 := &proc{role: "worker-2", log: "logs/worker-2.log"}
@@ -79,8 +81,12 @@ func TestChecksDetectDuplicates(t *testing.T) {
 				{ID: "job-2", Status: pb.JobStatus_COMPLETED, Attempt: 1},
 			},
 			records: []effects.Record{
-				{JobID: "job-1", WorkerID: "aaaaaaaa", Outcome: effects.OutcomeSuccess},
-				{JobID: "job-2", WorkerID: "bbbbbbbb", Outcome: effects.OutcomeSuccess},
+				{JobID: "job-1", WorkerID: "aaaaaaaa", ExecutionID: "e1", Outcome: effects.OutcomeSuccess},
+				{JobID: "job-2", WorkerID: "bbbbbbbb", ExecutionID: "e2", Outcome: effects.OutcomeSuccess},
+			},
+			applied: []effects.Applied{
+				{JobID: "job-1", ExecutionID: "e1", WorkerID: "aaaaaaaa", Attempt: 2},
+				{JobID: "job-2", ExecutionID: "e2", WorkerID: "bbbbbbbb", Attempt: 1},
 			},
 			acks: []ack{{jobID: "job-1", attempt: 2, worker: w1}, {jobID: "job-2", attempt: 1, worker: w2}},
 		}
@@ -113,22 +119,75 @@ func TestChecksDetectDuplicates(t *testing.T) {
 		t.Fatal("an ack with no attempt passed")
 	}
 
+	// Ran twice, applied once: the outcome the fix is meant to produce.
 	st = base()
-	st.records = append(st.records, effects.Record{JobID: "job-1", WorkerID: "bbbbbbbb", Outcome: effects.OutcomeSuccess})
-	if r := h.checkEffects(st); r.pass {
-		t.Fatal("two success records for job-1 passed")
+	st.records = append(st.records, effects.Record{JobID: "job-1", WorkerID: "bbbbbbbb", ExecutionID: "e3", Outcome: effects.OutcomeSuccess})
+	r := h.checkEffects(st)
+	if !r.pass {
+		t.Fatalf("two executions with one applied effect failed: %v", r.evidence)
+	}
+	if !strings.Contains(strings.Join(r.evidence, "\n"), "ran 2 times, applied once") {
+		t.Fatalf("evidence does not report the rerun: %v", r.evidence)
 	}
 
 	st = base()
-	st.records = st.records[1:] // job-1 COMPLETED with no record
+	st.applied = st.applied[1:] // job-1 COMPLETED with no applied effect
 	if r := h.checkEffects(st); r.pass {
-		t.Fatal("COMPLETED job with no success record passed")
+		t.Fatal("COMPLETED job with no applied effect passed")
 	}
 
 	st = base()
-	st.records = append(st.records, effects.Record{JobID: "job-1", WorkerID: "bbbbbbbb", Outcome: effects.OutcomeFailure})
+	st.applied = append(st.applied, effects.Applied{JobID: "job-1", ExecutionID: "e1", WorkerID: "aaaaaaaa", Attempt: 2})
+	if r := h.checkEffects(st); r.pass {
+		t.Fatal("COMPLETED job with two applied effects passed")
+	}
+
+	st = base()
+	st.applied[0].ExecutionID = "ghost"
+	if r := h.checkEffects(st); r.pass {
+		t.Fatal("an effect applied by an execution with no record passed")
+	}
+
+	st = base()
+	st.applied = append(st.applied, effects.Applied{JobID: "job-9", ExecutionID: "e2", WorkerID: "bbbbbbbb", Attempt: 1})
+	if r := h.checkEffects(st); r.pass {
+		t.Fatal("an applied effect for a job this run did not submit passed")
+	}
+
+	// Guarantee limit (b): a job that did not complete may still have applied
+	// its effect. Reported, not failed.
+	st = base()
+	st.ref[0].Status = pb.JobStatus_PERMANENTLY_FAILED
+	r = h.checkEffects(st)
+	if !r.pass {
+		t.Fatalf("an applied effect on a PERMANENTLY_FAILED job failed the check: %v", r.evidence)
+	}
+	if !strings.Contains(strings.Join(r.evidence, "\n"), "note: job job-1 is PERMANENTLY_FAILED") {
+		t.Fatalf("the applied effect on a failed job was not reported: %v", r.evidence)
+	}
+
+	st = base()
+	st.records = append(st.records, effects.Record{JobID: "job-1", WorkerID: "bbbbbbbb", ExecutionID: "e4", Outcome: effects.OutcomeFailure})
 	if r := h.checkEffects(st); !r.pass {
 		t.Fatalf("an extra failure record should not fail the check: %v", r.evidence)
+	}
+
+	st = base()
+	st.appliedErr = os.ErrNotExist
+	if r := h.checkEffects(st); r.pass {
+		t.Fatal("an unreadable applied-effect store passed")
+	}
+}
+
+// The executing line before a record line ties the execution to its attempt.
+func TestRecordLineFollowsExecutingLine(t *testing.T) {
+	m := executeRe.FindStringSubmatch("[ab12cd34] 2026/12/20 10:00:00 worker: executing job id=job-1 attempt=2 (simulated work for 4.9s)")
+	if m == nil || m[1] != "job-1" || m[2] != "2" {
+		t.Fatalf("executing match = %q", m)
+	}
+	m = recordRe.FindStringSubmatch("[ab12cd34] 2026/12/20 10:00:05 worker: side effect recorded job id=job-1 execution=e-77 outcome=success retries=0")
+	if m == nil || m[1] != "job-1" || m[2] != "e-77" {
+		t.Fatalf("record match = %q", m)
 	}
 }
 

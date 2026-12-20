@@ -1,14 +1,16 @@
-// Package effects is the worker's one externally visible side effect: a record
-// written for every execution of a job, after the work and before the outcome
-// is reported to the coordinator.
+// Package effects holds the worker's two externally visible traces of a job.
 //
-// A job today is only a sleep, so running it twice leaves no trace. These
-// records are the trace. Each worker appends to its own file, one write per
-// record, so records from different workers never interleave and a reader can
-// count exactly how many times each job's work was carried out.
+// A Record is written for every execution of a job, after the work and before
+// the outcome is reported to the coordinator. A job today is only a sleep, so
+// running it twice leaves no trace; these records are the trace. Each worker
+// appends to its own file, one write per record, so records from different
+// workers never interleave and a reader can count exactly how many times each
+// job's work was carried out. Writing a record is deliberately not idempotent:
+// its point is to expose double execution, not to hide it.
 //
-// Writing a record is deliberately not idempotent. The point of the record is
-// to expose double execution, not to hide it.
+// An Applied row (see AppliedStore) is the job's effect proper, the thing a
+// real job would do to the outside world. It is idempotent: one row per job,
+// first write wins. Together the two show "ran twice, applied once".
 package effects
 
 import (

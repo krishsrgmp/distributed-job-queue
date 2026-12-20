@@ -21,7 +21,11 @@ var (
 	// The attempt is optional so logs from a pre-fencing worker still parse;
 	// such an ack records attempt 0, which check 2 reports as unfenced.
 	ackRe     = regexp.MustCompile(`worker: coordinator acknowledged completion id=(\S+)(?: attempt=(\d+))?`)
-	executeRe = regexp.MustCompile(`worker: executing job id=(\S+)`)
+	executeRe = regexp.MustCompile(`worker: executing job id=(\S+)(?: attempt=(\d+))?`)
+	// The per-execution record's log line. Together with the executing line
+	// before it in the same log (a worker runs one job at a time), it ties an
+	// execution id to the attempt it ran under.
+	recordRe = regexp.MustCompile(`worker: side effect recorded job id=(\S+) execution=(\S+)`)
 )
 
 // findLine returns the 1-based number and text of the first line in path that

@@ -4,7 +4,9 @@
 //  1. every job ends COMPLETED or PERMANENTLY_FAILED, within a deadline;
 //  2. the coordinator accepts at most one completion per job, and only from
 //     the job's final attempt (the fencing token);
-//  3. each completed job's side effect happens exactly once;
+//  3. each completed job has exactly one applied effect in the shared store
+//     (the work itself may have run more than once: executions and applied
+//     effects are reported separately);
 //  4. every live node's database holds identical rows.
 //
 // It is the yardstick for the fencing work, so it reports evidence for every
