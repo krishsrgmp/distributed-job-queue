@@ -18,8 +18,10 @@ import (
 // Worker log patterns. Every worker line starts with "[<worker-id>] ".
 var (
 	workerIDRe = regexp.MustCompile(`^\[([0-9a-f]{8})\] `)
-	ackRe      = regexp.MustCompile(`worker: coordinator acknowledged completion id=(\S+)`)
-	executeRe  = regexp.MustCompile(`worker: executing job id=(\S+)`)
+	// The attempt is optional so logs from a pre-fencing worker still parse;
+	// such an ack records attempt 0, which check 2 reports as unfenced.
+	ackRe     = regexp.MustCompile(`worker: coordinator acknowledged completion id=(\S+)(?: attempt=(\d+))?`)
+	executeRe = regexp.MustCompile(`worker: executing job id=(\S+)`)
 )
 
 // findLine returns the 1-based number and text of the first line in path that
@@ -93,11 +95,12 @@ type row struct {
 	Status     pb.JobStatus
 	RetryCount int32
 	RunAfter   int64
+	Attempt    int32
 }
 
 func (r row) String() string {
-	return fmt.Sprintf("%s payload=%q status=%s retry_count=%d run_after=%d",
-		r.ID, r.Payload, r.Status, r.RetryCount, r.RunAfter)
+	return fmt.Sprintf("%s payload=%q status=%s retry_count=%d run_after=%d attempt=%d",
+		r.ID, r.Payload, r.Status, r.RetryCount, r.RunAfter, r.Attempt)
 }
 
 // snapshot reads every row of one node's database, sorted by job id.
@@ -108,7 +111,7 @@ func snapshot(path string) ([]row, error) {
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`SELECT id, payload, status, retry_count, run_after FROM jobs ORDER BY id`)
+	rows, err := db.Query(`SELECT id, payload, status, retry_count, run_after, attempt FROM jobs ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +121,7 @@ func snapshot(path string) ([]row, error) {
 	for rows.Next() {
 		var r row
 		var status int32
-		if err := rows.Scan(&r.ID, &r.Payload, &status, &r.RetryCount, &r.RunAfter); err != nil {
+		if err := rows.Scan(&r.ID, &r.Payload, &status, &r.RetryCount, &r.RunAfter, &r.Attempt); err != nil {
 			return nil, err
 		}
 		r.Status = pb.JobStatus(status)
@@ -159,7 +162,7 @@ func equalRows(a, b []row) bool {
 	for i := range a {
 		if a[i].ID != b[i].ID || !bytes.Equal(a[i].Payload, b[i].Payload) ||
 			a[i].Status != b[i].Status || a[i].RetryCount != b[i].RetryCount ||
-			a[i].RunAfter != b[i].RunAfter {
+			a[i].RunAfter != b[i].RunAfter || a[i].Attempt != b[i].Attempt {
 			return false
 		}
 	}

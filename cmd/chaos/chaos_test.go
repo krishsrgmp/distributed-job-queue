@@ -62,7 +62,8 @@ func TestFailedIsNotTerminal(t *testing.T) {
 }
 
 // The checks must fail on the exact shape the worker-pause scenario produces:
-// two acks or two success records for one COMPLETED job.
+// two acks, an ack credited to a superseded attempt, or two success records
+// for one COMPLETED job.
 func TestChecksDetectDuplicates(t *testing.T) {
 	w1 := &proc{role: "worker-1", log: "logs/worker-1.log"}
 	w2 := &proc{role: "worker-2", log: "logs/worker-2.log"}
@@ -73,12 +74,15 @@ func TestChecksDetectDuplicates(t *testing.T) {
 	}
 	base := func() *state {
 		return &state{
-			ref: []row{{ID: "job-1", Status: pb.JobStatus_COMPLETED}, {ID: "job-2", Status: pb.JobStatus_COMPLETED}},
+			ref: []row{
+				{ID: "job-1", Status: pb.JobStatus_COMPLETED, Attempt: 2},
+				{ID: "job-2", Status: pb.JobStatus_COMPLETED, Attempt: 1},
+			},
 			records: []effects.Record{
 				{JobID: "job-1", WorkerID: "aaaaaaaa", Outcome: effects.OutcomeSuccess},
 				{JobID: "job-2", WorkerID: "bbbbbbbb", Outcome: effects.OutcomeSuccess},
 			},
-			acks: []ack{{jobID: "job-1", worker: w1}, {jobID: "job-2", worker: w2}},
+			acks: []ack{{jobID: "job-1", attempt: 2, worker: w1}, {jobID: "job-2", attempt: 1, worker: w2}},
 		}
 	}
 
@@ -90,9 +94,23 @@ func TestChecksDetectDuplicates(t *testing.T) {
 	}
 
 	st := base()
-	st.acks = append(st.acks, ack{jobID: "job-1", worker: w2})
+	st.acks = append(st.acks, ack{jobID: "job-1", attempt: 2, worker: w2})
 	if r := h.checkAcks(st); r.pass {
 		t.Fatal("two acks for job-1 passed")
+	}
+
+	// The Phase 1 failure: one ack, but to the reclaimed attempt.
+	st = base()
+	st.acks[0].attempt = 1
+	if r := h.checkAcks(st); r.pass {
+		t.Fatal("an ack to superseded attempt 1 of job-1 (final attempt 2) passed")
+	}
+
+	// An ack line with no attempt cannot show it was fenced.
+	st = base()
+	st.acks[1].attempt = 0
+	if r := h.checkAcks(st); r.pass {
+		t.Fatal("an ack with no attempt passed")
 	}
 
 	st = base()
@@ -111,6 +129,29 @@ func TestChecksDetectDuplicates(t *testing.T) {
 	st.records = append(st.records, effects.Record{JobID: "job-1", WorkerID: "bbbbbbbb", Outcome: effects.OutcomeFailure})
 	if r := h.checkEffects(st); !r.pass {
 		t.Fatalf("an extra failure record should not fail the check: %v", r.evidence)
+	}
+}
+
+// The ack pattern must pick up the attempt the worker logs, and still match
+// (with attempt 0) a line that has none.
+func TestAckLineCarriesAttempt(t *testing.T) {
+	m := ackRe.FindStringSubmatch("[ab12cd34] 2026/12/20 10:00:00 worker: coordinator acknowledged completion id=job-1 attempt=2")
+	if m == nil || m[1] != "job-1" || m[2] != "2" {
+		t.Fatalf("match = %q, want id job-1 attempt 2", m)
+	}
+	m = ackRe.FindStringSubmatch("worker: coordinator acknowledged completion id=job-1")
+	if m == nil || m[1] != "job-1" || m[2] != "" {
+		t.Fatalf("match = %q, want id job-1 and no attempt", m)
+	}
+}
+
+// Attempt is replicated state, so a node holding a different token must count
+// as diverged.
+func TestEqualRowsComparesAttempt(t *testing.T) {
+	a := []row{{ID: "1", Status: pb.JobStatus_RUNNING, Attempt: 2}}
+	b := []row{{ID: "1", Status: pb.JobStatus_RUNNING, Attempt: 1}}
+	if equalRows(a, b) {
+		t.Fatal("rows differing only in attempt compared equal")
 	}
 }
 

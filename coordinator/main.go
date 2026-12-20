@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -61,6 +62,16 @@ type server struct {
 	// dial. Raft only knows about Raft addresses, which are useless to a
 	// worker, so redirects are built from this static map of the peer list.
 	grpcAddrs map[raft.ServerID]string
+
+	// ready is set once this node, as leader, has caught its FSM up with the
+	// log and reset heartbeats (see watchLeadership), and cleared when it
+	// loses leadership. SendHeartbeat checks a worker's attempt against the
+	// local queue without going through Raft, so until the FSM has applied
+	// the previous term's entries it could see a job as PENDING on an older
+	// attempt and wrongly reject a valid lease, and the worker would drop its
+	// job. Raft commands need no such gate: Apply runs after every earlier
+	// entry by construction.
+	ready atomic.Bool
 }
 
 // leaderHint reports the current leader's Raft id and the gRPC address workers
@@ -130,6 +141,9 @@ func (s *server) apply(data []byte, id string) (any, error) {
 		return nil, s.raftErr(err)
 	}
 	if err, ok := future.Response().(error); ok {
+		if errors.Is(err, queue.ErrStaleAttempt) {
+			log.Printf("coordinator: rejected stale report for job id=%s: %v", id, err)
+		}
 		return nil, grpcErrFromQueue(err, id)
 	}
 	return future.Response(), nil
@@ -186,10 +200,15 @@ func (s *server) PollJob(_ context.Context, _ *pb.PollJobRequest) (*pb.PollJobRe
 	return &pb.PollJobResponse{Job: job}, nil
 }
 
-// CompleteJob marks a job done across the cluster.
+// CompleteJob marks a job done across the cluster, on behalf of the attempt
+// the worker was dispatched with. FSM.Apply rejects it if that attempt is no
+// longer the job's current one.
 func (s *server) CompleteJob(_ context.Context, req *pb.CompleteJobRequest) (*pb.CompleteJobResponse, error) {
 	if req.Id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	if req.Attempt <= 0 {
+		return nil, errNoAttempt
 	}
 
 	data, err := fsm.EncodeComplete(req.Id, req.Attempt)
@@ -200,14 +219,18 @@ func (s *server) CompleteJob(_ context.Context, req *pb.CompleteJobRequest) (*pb
 		return nil, err
 	}
 
-	log.Printf("coordinator: completed job id=%s", req.Id)
+	log.Printf("coordinator: completed job id=%s attempt=%d", req.Id, req.Attempt)
 	return &pb.CompleteJobResponse{}, nil
 }
 
-// FailJob records a failed attempt and applies exponential backoff.
+// FailJob records a failed attempt and applies exponential backoff. Like
+// CompleteJob, it is fenced by the worker's attempt.
 func (s *server) FailJob(_ context.Context, req *pb.FailJobRequest) (*pb.FailJobResponse, error) {
 	if req.Id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	if req.Attempt <= 0 {
+		return nil, errNoAttempt
 	}
 
 	data, err := fsm.EncodeFail(req.Id, req.Attempt, req.Reason)
@@ -218,7 +241,7 @@ func (s *server) FailJob(_ context.Context, req *pb.FailJobRequest) (*pb.FailJob
 		return nil, err
 	}
 
-	log.Printf("coordinator: failed job id=%s reason=%q", req.Id, req.Reason)
+	log.Printf("coordinator: failed job id=%s attempt=%d reason=%q", req.Id, req.Attempt, req.Reason)
 	return &pb.FailJobResponse{}, nil
 }
 
@@ -233,15 +256,31 @@ func (s *server) SendHeartbeat(_ context.Context, req *pb.SendHeartbeatRequest) 
 	if req.Id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
+	if req.Attempt <= 0 {
+		return nil, errNoAttempt
+	}
 	if !s.node.IsLeader() {
 		return nil, s.notLeaderErr()
 	}
+	if !s.ready.Load() {
+		// Transient by design: the client retries Unavailable, and the worker
+		// keeps working rather than treating it as losing the job.
+		return nil, status.Error(codes.Unavailable, "leader is catching up with the log; retry shortly")
+	}
 
 	if err := s.q.Heartbeat(req.Id, req.Attempt); err != nil {
+		if errors.Is(err, queue.ErrStaleAttempt) {
+			log.Printf("coordinator: rejected stale heartbeat for job id=%s: %v", req.Id, err)
+		}
 		return nil, grpcErrFromQueue(err, req.Id)
 	}
 	return &pb.SendHeartbeatResponse{}, nil
 }
+
+// errNoAttempt rejects a report that carries no attempt. Attempts start at 1,
+// so 0 can only come from a worker built before fencing existed.
+var errNoAttempt = status.Error(codes.InvalidArgument,
+	"attempt is required: send the attempt PollJob returned with the job")
 
 // grpcErrFromQueue maps domain errors to gRPC status codes.
 func grpcErrFromQueue(err error, id string) error {
@@ -252,6 +291,10 @@ func grpcErrFromQueue(err error, id string) error {
 		return status.Errorf(codes.NotFound, "job %q not found", id)
 	case errors.Is(err, queue.ErrBadTransition):
 		return status.Errorf(codes.FailedPrecondition, "job %q is not in RUNNING state", id)
+	case errors.Is(err, queue.ErrStaleAttempt):
+		// FailedPrecondition, not Aborted: the client retries Aborted, and a
+		// superseded lease will never become current again.
+		return status.Errorf(codes.FailedPrecondition, "job %q: %v", id, err)
 	default:
 		return status.Errorf(codes.Internal, "queue error: %v", err)
 	}
@@ -292,6 +335,7 @@ func (s *server) watchLeadership(stop <-chan struct{}) {
 			return
 		case isLeader := <-leaderCh:
 			if !isLeader {
+				s.ready.Store(false)
 				log.Printf("coordinator: lost leadership — standing by as a follower")
 				continue
 			}
@@ -307,6 +351,10 @@ func (s *server) watchLeadership(stop <-chan struct{}) {
 			}
 
 			n := s.q.ResetHeartbeats(time.Now())
+			// Open the heartbeat gate even if the barrier failed, as the reset
+			// above already does: leaving it shut would turn every heartbeat
+			// away, and the watchdog would then reclaim every running job.
+			s.ready.Store(true)
 			log.Printf("coordinator: became leader — reset heartbeats for %d running job(s), "+
 				"workers have %s to check in", n, heartbeatTimeout)
 		}

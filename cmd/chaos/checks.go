@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,9 +26,10 @@ func (r *result) addf(format string, args ...any) {
 
 // ack is one "coordinator acknowledged completion" line in a worker log.
 type ack struct {
-	jobID  string
-	worker *proc
-	line   int // 1-based line number in the worker's log
+	jobID   string
+	attempt int32 // the attempt the worker reported; 0 if the line carries none
+	worker  *proc
+	line    int // 1-based line number in the worker's log
 }
 
 // state is everything the checks read, gathered once after settle.
@@ -60,7 +62,11 @@ func (h *harness) gather() *state {
 	for _, w := range h.cl.workers {
 		for i, l := range readLines(w.log) {
 			if m := ackRe.FindStringSubmatch(l); m != nil {
-				st.acks = append(st.acks, ack{jobID: m[1], worker: w, line: i + 1})
+				a := ack{jobID: m[1], worker: w, line: i + 1}
+				if n, err := strconv.ParseInt(m[2], 10, 32); err == nil {
+					a.attempt = int32(n)
+				}
+				st.acks = append(st.acks, a)
 			}
 		}
 	}
@@ -115,7 +121,7 @@ func (h *harness) printJobTable(st *state) {
 	}
 	acksBy := map[string][]string{}
 	for _, a := range st.acks {
-		acksBy[a.jobID] = append(acksBy[a.jobID], h.workerLabel(a.worker))
+		acksBy[a.jobID] = append(acksBy[a.jobID], fmt.Sprintf("%s@a%d", h.workerLabel(a.worker), a.attempt))
 	}
 	succBy, failBy := map[string][]string{}, map[string]int{}
 	for _, r := range st.records {
@@ -128,12 +134,12 @@ func (h *harness) printJobTable(st *state) {
 
 	fmt.Println()
 	fmt.Printf("Jobs (status from %s):\n", st.refNode)
-	fmt.Printf("  %-8s  %-18s  %-5s  %-30s  %s\n", "job", "status", "retry", "completion acked to", "success records (failure records)")
+	fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-30s  %s\n", "job", "status", "retry", "attempt", "completion acked to", "success records (failure records)")
 	for _, id := range h.submitted {
 		r, ok := status[id]
-		s, retry := "MISSING", "-"
+		s, retry, attempt := "MISSING", "-", "-"
 		if ok {
-			s, retry = r.Status.String(), fmt.Sprint(r.RetryCount)
+			s, retry, attempt = r.Status.String(), fmt.Sprint(r.RetryCount), fmt.Sprint(r.Attempt)
 		}
 		recs := strings.Join(succBy[id], ", ")
 		if recs == "" {
@@ -146,7 +152,7 @@ func (h *harness) printJobTable(st *state) {
 		if acked == "" {
 			acked = "none"
 		}
-		fmt.Printf("  %-8s  %-18s  %-5s  %-30s  %s\n", short(id), s, retry, acked, recs)
+		fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-30s  %s\n", short(id), s, retry, attempt, acked, recs)
 	}
 }
 
@@ -217,9 +223,13 @@ func formatCounts(counts map[pb.JobStatus]int) string {
 }
 
 // checkAcks: at most one "coordinator acknowledged completion" per job across
-// all worker logs. Which worker got each acknowledgment is in the job table.
+// all worker logs, and that acknowledgment went to the job's final attempt as
+// recorded in the database. Before fencing, a reclaimed worker could report
+// first and be credited for a job another worker was running; this is the
+// check that catches it. Which worker got each acknowledgment is in the job
+// table.
 func (h *harness) checkAcks(st *state) result {
-	r := result{name: "at most one accepted completion per job", pass: true}
+	r := result{name: "at most one accepted completion per job, from its final attempt", pass: true}
 	byJob := map[string][]ack{}
 	perWorker := map[*proc]int{}
 	for _, a := range st.acks {
@@ -234,11 +244,20 @@ func (h *harness) checkAcks(st *state) result {
 	r.addf("%d acknowledgments for %d distinct jobs; by worker: %s", len(st.acks), len(byJob), strings.Join(tally, " "))
 
 	status := map[string]pb.JobStatus{}
+	final := map[string]int32{}
 	for _, row := range st.ref {
 		status[row.ID] = row.Status
+		final[row.ID] = row.Attempt
 	}
 	for _, id := range h.submitted {
 		acks := byJob[id]
+		for _, a := range acks {
+			if a.attempt != final[id] {
+				r.pass = false
+				r.addf("job %s acknowledged to %s on attempt %d, but its final attempt is %d (%s line %d)",
+					id, h.workerLabel(a.worker), a.attempt, final[id], h.rel(a.worker.log), a.line)
+			}
+		}
 		if len(acks) > 1 {
 			r.pass = false
 			var who []string

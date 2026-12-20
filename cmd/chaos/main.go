@@ -2,7 +2,8 @@
 // fault, and checks the invariants the queue is supposed to hold:
 //
 //  1. every job ends COMPLETED or PERMANENTLY_FAILED, within a deadline;
-//  2. the coordinator accepts at most one completion per job;
+//  2. the coordinator accepts at most one completion per job, and only from
+//     the job's final attempt (the fencing token);
 //  3. each completed job's side effect happens exactly once;
 //  4. every live node's database holds identical rows.
 //
