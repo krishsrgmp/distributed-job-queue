@@ -46,11 +46,31 @@ the failover run: the new leader reset heartbeats for all 4 running jobs.
 
 ## Known gaps
 
-- No worker fencing: after failover, a stale worker can complete a job that
-  was reassigned.
-- Heartbeat rescue never increments retry_count, so a job that crashes every
-  worker could loop forever.
-- No SubmitJob idempotency: a retried submit can create a duplicate.
+The three gaps found during the HA work are closed by Phase 2 (results below,
+design in [docs/FENCING_PLAN.md](docs/FENCING_PLAN.md)):
+
+- ~~No worker fencing.~~ Every dispatch gets an attempt number, and a report or
+  heartbeat from any attempt but the current one is rejected.
+- ~~Heartbeat rescue never counts.~~ Rescues count in `rescue_count`, and the
+  third ends the job PERMANENTLY_FAILED with a reason.
+- ~~No SubmitJob idempotency.~~ A client key makes a retried submit return the
+  original job.
+
+What remains:
+
+- **The work itself can still run more than once.** Fencing stops a stale
+  worker's report from counting, not the worker. Only effects written through
+  the shared effect store are applied once per job; anything else a job does
+  (logs, the per-execution record, a non-idempotent external call) happens once
+  per execution.
+- **A PERMANENTLY_FAILED job may still have applied its effect.** Seen in every
+  poison run below. The effect store, not the job status, says whether the
+  effect happened.
+- **Submits without a key can still be duplicated.**
+- **A requeued job goes to the back of the queue, with no backoff after a
+  rescue.** This is why the worker-pause and poison pauses last about 45 s.
+- **No mixed-version clusters.** The fencing fields are new proto fields that
+  an older binary would ignore, so an upgrade stops the whole cluster first.
 
 ## Phase 1: reproducing the fencing gap (before)
 
@@ -140,3 +160,95 @@ The two success records for the job:
   got "no leader elected yet" with no address, and the client's path for that
   case rotates to the next node (node2) without logging. All 20 completions
   in run 3 were committed by node2.
+
+## Phase 2: fencing, idempotent effects, submit dedup, rescue cap (after)
+
+Same harness, same cluster (3 coordinators, 3 workers, failure rate 0,
+4-6 s jobs, 20 jobs), after the Phase 2 changes. Design:
+[docs/FENCING_PLAN.md](docs/FENCING_PLAN.md).
+
+Two checks changed meaning, so they are stated again:
+
+- **Check 2** now also requires the accepted completion to come from the
+  job's final attempt. In Phase 1 it passed while crediting the stale worker.
+- **Check 3** is now "exactly one *applied* effect per completed job". The
+  per-execution record from Phase 1 is unchanged and still written on every
+  run. The job's effect is now a separate row in a store shared by all
+  workers, keyed by job id, where only the first write lands. Executions and
+  applied effects are reported separately.
+
+A new scenario, `poison`, stops every worker that receives one chosen job
+until the coordinator gives up on it, then resumes them all.
+
+### Before and after: worker-pause
+
+| | Phase 1 (before, 2026-12-18) | Phase 2 (after, 2026-12-20) |
+|---|---|---|
+| Runs passing all four checks | 0 of 5 | 5 of 5 |
+| Check 3 | Fail 5/5 (two success records) | Pass 5/5 |
+| Completion of the duplicated job credited to | worker-1, the stale worker | the worker on attempt 2 |
+| Stale worker's CompleteJob | accepted | rejected: "attempt 1 superseded, job is on attempt 2" |
+| Executions of the duplicated job | 2 | 2 |
+| Effects applied for it | 2 (nothing deduplicated the work) | 1 |
+| Can the two runs be told apart? | No: both saw retry_count 0 | Yes: attempt 1 and attempt 2 |
+
+### Results, 2026-12-20
+
+Checks: (1) every job ends COMPLETED or PERMANENTLY_FAILED; (2) at most one
+accepted completion per job, from its final attempt; (3) exactly one applied
+effect per completed job; (4) live nodes' databases identical. Executions and
+applied effects are totals for the run.
+
+| Run | 1 | 2 | 3 | 4 | Pause | Executions | Applied | Completion credited to | Effect applied by |
+|---|---|---|---|---|---|---|---|---|---|
+| worker-pause 1 | Pass | Pass | Pass | Pass | 46.0 s | 21 | 20 | worker-3, attempt 2 | worker-1, attempt 1 |
+| worker-pause 2 | Pass | Pass | Pass | Pass | 46.8 s | 21 | 20 | worker-3, attempt 2 | worker-1, attempt 1 |
+| worker-pause 3 | Pass | Pass | Pass | Pass | 44.9 s | 21 | 20 | worker-3, attempt 2 | worker-1, attempt 1 |
+| worker-pause 4 | Pass | Pass | Pass | Pass | 47.8 s | 21 | 20 | worker-3, attempt 2 | worker-1, attempt 1 |
+| worker-pause 5 | Pass | Pass | Pass | Pass | 45.3 s | 21 | 20 | worker-3, attempt 2 | worker-1, attempt 1 |
+| leader-pause 1 | Pass | Pass | Pass | Pass | 2.6 s | 20 | 20 | n/a | n/a |
+| leader-pause 2 | Pass | Pass | Pass | Pass | 1.7 s | 20 | 20 | n/a | n/a |
+| leader-pause 3 | Pass | Pass | Pass | Pass | 1.9 s | 20 | 20 | n/a | n/a |
+| poison 1 | Pass | Pass | Pass | Pass | 76.0 s | 22 | 20 | none (PERMANENTLY_FAILED) | attempt 3 |
+| poison 2 | Pass | Pass | Pass | Pass | 75.9 s | 22 | 20 | none (PERMANENTLY_FAILED) | attempt 1 |
+| poison 3 | Pass | Pass | Pass | Pass | 76.0 s | 22 | 20 | none (PERMANENTLY_FAILED) | attempt 1 |
+
+"Pause" is how long the stopped worker was held (worker-pause), the time until
+another node was elected (leader-pause), or the time from the start of the run
+until the coordinator gave up on the poison job (poison). The last two columns
+are for the job the fault hit.
+
+Every run in every scenario also passed a live submit-dedup probe: job 1
+resubmitted with its own key came back as the same job, marked deduplicated,
+and the same key with a different payload was refused with ALREADY_EXISTS. A
+100-job load test (3 nodes, 4 workers, default 10% failure rate) completed
+100/100 at 1.8 jobs/sec, the same as the baseline.
+
+### Observations
+
+- **Ran twice, applied once.** In every worker-pause run the duplicated job
+  has two execution records and one applied effect. The coordinator credited
+  the worker holding attempt 2, and the stale worker's report was rejected.
+- **The stale worker's effect is the one that lands, every time.** It is
+  resumed after its work time has already passed, so it writes before the
+  current worker finishes. This is the timeline where a fencing-token check
+  at the destination would not help: the older token arrives first, with no
+  newer one to compare it to, and is accepted; then the newer one arrives and
+  is accepted too. Keying the effect by job id is what makes the second write
+  a no-op.
+- **The rejection and the resume arrive together.** The stale worker's first
+  heartbeat after SIGCONT is rejected as stale in the same instant its work
+  timer fires. The worker only abandons a job if the rejection arrives while
+  the work is still in progress, judged by the clock, so a late rejection
+  cannot make the execution count depend on goroutine scheduling.
+- **The rescue cap ends a poison pill, and limit (b) shows up live.** In each
+  poison run the job was dispatched 3 times, reclaimed 3 times, and marked
+  PERMANENTLY_FAILED with reason "abandoned: 3 workers stopped heartbeating
+  (last attempt 3)". Once resumed, all three workers finished it: 3 execution
+  records, 1 applied effect, all three reports refused. So the job is
+  PERMANENTLY_FAILED and its effect was applied. Which attempt's effect lands
+  varies, because all three resume together.
+- **Leader-pause is still a control.** In each run, the only line any worker
+  logged about the failover was one heartbeat redirect to the new leader. No
+  worker lost a lease, and no heartbeat was turned away while the new leader
+  caught up with the log.

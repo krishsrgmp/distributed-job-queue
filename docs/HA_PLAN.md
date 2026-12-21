@@ -358,3 +358,35 @@ All five stages are complete.
 - **No `SubmitJob` idempotency.** The leader generates a fresh job id on every
   `SubmitJob`, so a client that retries after a lost response (for example across a
   failover where the first attempt had already committed) creates a duplicate job.
+
+### Phase 2 status
+
+All three limitations above are closed. The design is in
+[FENCING_PLAN.md](FENCING_PLAN.md), and before and after chaos results are in
+[FINDINGS.md](../FINDINGS.md).
+
+- **Worker fencing.** Each dispatch increments a replicated `attempt` number
+  inside `FSM.Apply`. `CompleteJob`, `FailJob` and `SendHeartbeat` carry it,
+  and a report or heartbeat from any other attempt is rejected. Because the
+  number is replicated, a new leader rejects the same stale attempts after a
+  failover. Heartbeats stay leader-local as decided above, and a new leader
+  turns them away as `Unavailable` until its post-election `Barrier` has
+  finished, so it never judges a lease against a log it has not finished
+  applying.
+- **Rescue cap.** A heartbeat rescue now counts in `rescue_count`, separate
+  from `retry_count`. The third rescue marks the job `PERMANENTLY_FAILED`
+  with a reason instead of requeueing it.
+- **SubmitJob idempotency.** An optional client key is stored on the job and
+  checked inside `FSM.Apply`, so a retried submit returns the original job on
+  every node, including one that caught up from a snapshot.
+
+None of this adds a command type: the new data travels in new fields of the
+existing commands and of `Job`, and the SQLite mirror gains matching columns.
+
+| Stage | Description | Commit |
+|---|---|---|
+| 1a | Fencing token in the replicated state | `ec68ffd` |
+| 1b | Fencing at the coordinator and worker | `f3dad63` |
+| 2 | Idempotent effects | `0cc77ce` |
+| 3 | SubmitJob idempotency keys | `b0550c3` |
+| 4 | Rescue cap | `1b67b73` |

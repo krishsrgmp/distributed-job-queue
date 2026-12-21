@@ -54,7 +54,7 @@ counts failures and drives backoff, and rescue doesn't touch it.
 **The check runs inside Apply, not as a leader pre-check.** A REQUEUE_STALE plus a POLL can
 commit between a pre-check and the COMPLETE entry, so a pre-check would be a
 time-of-check/time-of-use race. In `queue.Complete(id, attempt)` and
-`FailAt(id, reason, attempt, now)`:
+`FailAt(id, attempt, reason, now)`:
 
 | Job state vs request | Complete | Fail |
 |---|---|---|
@@ -88,9 +88,16 @@ rejected", writes nothing, reports nothing, and goes back to polling. **Revocati
 interrupts the work only.** Once the work has finished, the worker records and reports
 anyway. A check just before the effect would still be a time-of-check/time-of-use race (the
 lease can be revoked a microsecond later). The effect store (§2) is what makes a late write
-safe, so the worker doesn't pretend a check can. This also makes the Phase 1 timeline
-deterministic. When resumed, the stale worker's work timer has already fired and its
-heartbeat answer is still in flight, so it always writes. That keeps "ran twice" observable.
+safe, so the worker doesn't pretend a check can.
+
+"Finished" is decided by the clock, not by which channel `select` happens to pick. When a
+rejection arrives, the worker abandons only if the work's deadline has not yet passed. The
+chaos runs showed why this matters: after a long SIGSTOP, the stale worker's work timer and
+its heartbeat rejection become ready at the same instant (in all five final worker-pause
+runs, the stale worker logged the rejection on the line before its execution record). With both ready, `select` picks at random, so
+without the clock check the Phase 1 timeline would sometimes show one execution and
+sometimes two. With it, the stale worker always finishes and writes, which keeps "ran
+twice" observable.
 
 **Why fencing is still needed once effects are idempotent:** without it, a stale `FailJob`
 pushes a job that is RUNNING elsewhere into backoff (a third dispatch, and `retry_count`
@@ -99,8 +106,12 @@ coordinator's state. The effect store protects the outside world.
 
 ## 2. Idempotent side effects
 
-**Store:** `<effects-dir>/applied.db`, a SQLite file shared by all worker processes (WAL,
-`busy_timeout(5000)`). It uses the `modernc.org/sqlite` driver the project already has.
+**Store:** `<effects-dir>/applied.db`, a SQLite file shared by all worker processes
+(`busy_timeout(5000)`). It uses the `modernc.org/sqlite` driver the project already has.
+It keeps SQLite's default rollback journal rather than WAL: every worker opens the file at
+the same moment on startup, the store sees about one write per job so WAL's concurrent
+readers buy nothing, and the default `synchronous=FULL` makes each effect durable before
+the worker reports completion.
 
 ```sql
 CREATE TABLE IF NOT EXISTS applied_effects (
@@ -146,10 +157,15 @@ by the job (the logical operation) makes the second write a no-op whatever the o
 - **Dedup happens inside Apply.** The queue keeps `keys map[string]string` (key → job id),
   an index derived from the jobs and rebuilt by `Import`. In `applySubmit`, a non-empty key
   already in the index means no new job:
-  - same `payload` and `run_after` as the stored job → return the existing job with
-    `Deduplicated: true`;
-  - different → `ErrIdempotencyConflict`, which maps to `AlreadyExists` ("key K already used
-    for job J with a different request"). The client doesn't retry it.
+  - same `payload` as the stored job → return the existing job with `Deduplicated: true`;
+  - different payload → `ErrIdempotencyConflict`, which maps to `AlreadyExists` ("key K
+    belongs to job J"). The client doesn't retry it.
+
+  Only the payload is compared, not `run_after`. The stored job's `RunAfter` does not keep
+  what the client sent: backoff (`FailAt`) and a heartbeat rescue (`RequeueStaleAt`) both
+  rewrite it, so comparing it would refuse a genuine retry that arrives after the job has
+  failed once. A same-key retry with a different `run_after` is therefore treated as a
+  duplicate.
 
   It is deterministic because the decision depends only on the replicated index and the
   command's fields. Two concurrent submits with the same key are ordered by the log, and
@@ -158,7 +174,7 @@ by the job (the logical operation) makes the second write a no-op whatever the o
 - **Decision: a reused key with a different payload is rejected, not silently deduplicated.**
   A mismatch means a client bug (one key used for two logical jobs). Returning the old job
   would quietly drop the new request. Stripe-style APIs reject this case for the same
-  reason. The comparison uses the stored job, since the queue never evicts jobs.
+  reason. The comparison uses the stored job's payload, since the queue never evicts jobs.
 - **The handler must return the id from Apply's response** (a new `fsm.SubmitResult{Job,
   Deduplicated}`), not the UUID it generated. A deduplicated retry carries a fresh,
   unused UUID.
@@ -170,7 +186,9 @@ by the job (the logical operation) makes the second write a no-op whatever the o
   commit, the retry creates the job.
 - **Client:** new `client.Submit(ctx, payload, runAfter) (id string, deduped bool, err)`
   generates the key **once, before** `c.Call`, so every retry inside the loop reuses it.
-  `cmd/chaos` and `cmd/loadtest` switch to it.
+  `client.SubmitWithKey` takes a caller-chosen key instead. `cmd/loadtest` uses `Submit`;
+  `cmd/chaos` uses `SubmitWithKey`, generating each job's key before the call, because
+  its dedup probe needs job 1's key to resubmit it.
 
 ## 4. Poison-pill cap
 
@@ -182,13 +200,13 @@ Options compared:
 | Cap total dispatches by `attempt` | no new state; bounds total executions | mixes failures with crashes; puts policy on the fencing token; ceiling must be above 4 |
 | **Separate `rescue_count` (chosen)** | independent budgets, `retry_count`/backoff unchanged, token stays pure, precise reason | one more field/column |
 
-- `Job.rescue_count = 8`, `Job.failure_reason = 9`, and `const maxRescues = 3` in
-  `internal/queue`.
-- `RequeueStaleAt`: `RescueCount++`. If it reaches `maxRescues`, the job becomes
+- `Job.rescue_count = 8`, `Job.failure_reason = 9`, and `const MaxRescues = 3` in
+  `internal/queue`, exported so the chaos harness can use the same value.
+- `RequeueStaleAt`: `RescueCount++`. If it reaches `MaxRescues`, the job becomes
   PERMANENTLY_FAILED with `failure_reason = "abandoned: 3 workers stopped heartbeating
   (last attempt N)"` and is not requeued. Otherwise it is requeued as today. It is
   deterministic: replicated counter, compile-time constant, and a reason built only from
-  replicated values. (Changing `maxRescues` is a full-cluster upgrade, like `maxRetries`.)
+  replicated values. (Changing `MaxRescues` is a full-cluster upgrade, like `maxRetries`.)
 - `FailAt` now stores the worker's reason in `failure_reason` (today it's discarded).
   The reason is truncated to 512 bytes at the handler.
 - `applyRequeueStale` returns `{Requeued, Failed []string}`. The coordinator logs
@@ -202,7 +220,7 @@ Options compared:
 >   overlap (a paused worker may still be running when its job is re-dispatched), so the
 >   work can run more than once, but a job is dispatched **at most 6 times**. Every
 >   dispatch ends in a completion, a failure or a rescue. A job ends on its 4th failure
->   (`retry_count > maxRetries = 3`) or its 3rd rescue (`maxRescues = 3`), so the most it
+>   (`retry_count > maxRetries = 3`) or its 3rd rescue (`MaxRescues = 3`), so the most it
 >   can take is 3 failures + 2 rescues + 1 final dispatch.
 > - The coordinator accepts a completion or failure only from the job's current attempt.
 >   At most one completion is accepted per job, and it is credited to the current lease.
@@ -305,7 +323,7 @@ its key (expects the same id with `deduplicated=true`) and then with a different
 none, worker-pause and leader-pause pass; a 100-job `cmd/loadtest` run completes 100/100.
 
 **Stage 4: Poison-pill cap and the `poison` scenario.** `rescue_count`,
-`failure_reason`, `maxRescues = 3`, the `applyRequeueStale` result type, store columns,
+`failure_reason`, `MaxRescues = 3`, the `applyRequeueStale` result type, store columns,
 harness `row` columns (so check 4 compares them too), plus `cmd/chaos/poison.go`. The
 scenario takes the first job a worker executes (P) and SIGSTOPs each worker that receives
 P until the coordinator logs P PERMANENTLY_FAILED. Then it SIGCONTs them all, through the

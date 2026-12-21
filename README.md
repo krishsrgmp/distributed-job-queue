@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/krishsrgmp/distributed-job-queue/actions/workflows/ci.yml/badge.svg)](https://github.com/krishsrgmp/distributed-job-queue/actions/workflows/ci.yml)
 
-A job queue written in Go. Clients submit jobs to a coordinator over gRPC, and workers poll for jobs, run them, and report back. Failed jobs retry with exponential backoff, and jobs whose worker goes silent are reclaimed by a heartbeat watchdog. The coordinator runs as a 3-node [hashicorp/raft](https://github.com/hashicorp/raft) cluster, so the queue keeps dispatching when one node dies. Each node mirrors the replicated state into its own SQLite database. In a 500-job test where the leader was killed mid-run, all 500 jobs finished and the three databases were byte-identical.
+A job queue written in Go. Clients submit jobs to a coordinator over gRPC, and workers poll for jobs, run them, and report back. Failed jobs retry with exponential backoff, and jobs whose worker goes silent are reclaimed by a heartbeat watchdog. The coordinator runs as a 3-node [hashicorp/raft](https://github.com/hashicorp/raft) cluster, so the queue keeps dispatching when one node dies. Each node mirrors the replicated state into its own SQLite database. In a 500-job test where the leader was killed mid-run, all 500 jobs finished and the three databases were byte-identical. A chaos harness pauses workers and leaders to check that a reclaimed worker's late report is rejected, a job's effect is applied once even when its work runs twice, and a job that kills every worker ends instead of looping.
 
 ## Architecture
 
@@ -25,13 +25,17 @@ flowchart LR
 
 **Coordinator.** Every node runs the same binary and holds an in-memory queue plus its own SQLite file. Only the leader serves gRPC. A follower answers with a `NotLeader` error carrying the leader's gRPC address, and the client library reconnects and retries.
 
-**Writes go through Raft.** `SubmitJob`, `PollJob`, `CompleteJob`, `FailJob` and the watchdog's requeue are encoded as commands and proposed to the Raft log. Once a command commits, every node's FSM applies it to its in-memory queue and then writes SQLite, synchronously, before `Apply` returns. The leader resolves everything non-deterministic (job IDs, timestamps) before proposing, so every node reaches the same state.
+**Writes go through Raft.** `SubmitJob`, `PollJob`, `CompleteJob`, `FailJob` and the watchdog's requeue are encoded as commands and proposed to the Raft log. Once a command commits, every node's FSM applies it to its in-memory queue and then writes SQLite, synchronously, before `Apply` returns. The leader resolves everything non-deterministic (job IDs, timestamps) before proposing, so every node reaches the same state. Decisions that depend on replicated state, such as whether a report comes from a superseded attempt or whether a submit repeats an earlier key, are made inside `Apply`, so every node makes them the same way.
 
 **Heartbeats are not replicated.** `SendHeartbeat` updates leader-local memory only. After an election, the new leader waits for the log to finish replaying (`raft.Barrier`), then gives every running job a fresh heartbeat window.
 
 **Workers.** Each worker loops: poll, simulate 1-3 s of work, report success or failure (10% of runs fail by design), and send a heartbeat every 2 s while running. A job that has gone 10 s without a heartbeat is requeued by the leader's watchdog.
 
-**Job lifecycle.** `PENDING`, `RUNNING`, then `COMPLETED`. A failed run goes back to `PENDING` with a delay of 2^n seconds (n is the retry count). After 3 retries the job becomes `PERMANENTLY_FAILED`.
+**Fencing.** Every dispatch increments the job's `attempt` number, and `PollJob` returns it. `CompleteJob`, `FailJob` and `SendHeartbeat` carry it back, and the coordinator accepts them only while the job is still running on that attempt. A worker whose heartbeat is rejected while the work is still running stops and drops the job; work that has already finished is reported anyway, and the coordinator rejects that report.
+
+**Effects.** A successful run applies the job's effect through a store shared by all workers, keyed by job ID, where only the first write lands. Each run also writes its own execution record, which is not deduplicated, so the harness can see every time the work ran.
+
+**Job lifecycle.** `PENDING`, `RUNNING`, then `COMPLETED`. A failed run goes back to `PENDING` with a delay of 2^n seconds (n is the retry count). After 3 retries the job becomes `PERMANENTLY_FAILED`. A job reclaimed by the watchdog goes back to `PENDING` without using a retry, but those rescues have their own limit: the third makes the job `PERMANENTLY_FAILED`, with a reason.
 
 | Path | Purpose |
 |---|---|
@@ -40,9 +44,11 @@ flowchart LR
 | `internal/queue/` | In-memory queue and state machine for jobs |
 | `internal/fsm/` | Raft FSM wrapping the queue and the SQLite store |
 | `internal/cluster/` | Raft node setup and `--peers` parsing |
-| `internal/client/` | Leader-tracking gRPC client used by workers and the load test |
+| `internal/client/` | Leader-tracking gRPC client and idempotent `Submit`, used by workers, the load test and the harness |
+| `internal/effects/` | Per-execution records and the shared first-write-wins effect store |
 | `internal/store/` | SQLite persistence |
 | `cmd/loadtest/` | Submits jobs and watches all three databases |
+| `cmd/chaos/` | Chaos harness: starts a cluster, injects a fault, checks invariants |
 | `proto/` | gRPC and Raft command definitions |
 
 ## How to run it
@@ -91,7 +97,17 @@ go run ./cmd/chaos --scenario worker-pause
 go run ./cmd/chaos --scenario leader-pause
 ```
 
-Worker-pause shows the known fencing gap: a worker paused past the heartbeat timeout resumes, finishes, and is credited for a job another worker is also running, so the work runs twice. Leader-pause is a control and passes. Results are in [FINDINGS.md](FINDINGS.md).
+```bash
+go run ./cmd/chaos --scenario poison
+```
+
+Each run checks four invariants: every job ends `COMPLETED` or `PERMANENTLY_FAILED`; at most one completion is accepted per job, and only from its final attempt; every completed job has exactly one applied effect; and all live nodes' databases match.
+
+- **Worker-pause** stops a worker mid-job until its job is reclaimed and handed to another worker, then resumes it. The job's work runs twice, the late worker's report is rejected, and the effect is applied once.
+- **Leader-pause** stops the leader until another node is elected. It is a control.
+- **Poison** stops every worker that receives one chosen job, so the job is reclaimed three times and ends `PERMANENTLY_FAILED`. The held workers then finish it late, which shows a failed job's effect can still have been applied.
+
+Results, before and after the fixes, are in [FINDINGS.md](FINDINGS.md).
 
 ## Results and bugs found
 
@@ -105,11 +121,20 @@ The before-fix figure is low because the load test waited on the stuck job until
 
 After the failover run, the three nodes' databases were byte-identical.
 
+The chaos harness, before and after fencing and idempotent effects (20 jobs, 3 workers):
+
+| Scenario | Before | After |
+|---|---|---|
+| Worker-pause | 0 of 5 runs pass: the stale worker is credited and the effect is applied twice | 5 of 5 pass: the job runs twice, the effect is applied once, and the worker on the current attempt is credited |
+| Leader-pause | 3 of 3 pass | 3 of 3 pass |
+| Poison | (no rescue limit) | 3 of 3 pass: the job ends `PERMANENTLY_FAILED` after 3 rescues |
+
 Bugs found and fixed along the way:
 
 - **Silent persist failure.** Under load a SQLite write hit `SQLITE_BUSY`, and the coordinator logged a warning but still told the worker "success". One job in 500 stayed `RUNNING` forever. Fixed with a busy timeout and by returning the error.
 - **`CompleteJob` erased job history.** It saved a nearly empty job record and reset `retry_count` and `run_after`. Fixed by having the FSM read the real job first.
 - **Heartbeat reset ran before log replay finished.** A newly elected leader could reset heartbeats before older entries were applied, letting the watchdog wrongly reclaim in-flight jobs. A flaky test exposed it, and `raft.Barrier` fixed it.
+- **A stale worker could complete a reassigned job.** Found with the chaos harness and fixed with fencing and idempotent effects; see the delivery guarantee below.
 
 Details are in [FINDINGS.md](FINDINGS.md).
 
@@ -129,21 +154,39 @@ The full reasoning is in [docs/HA_PLAN.md](docs/HA_PLAN.md).
 - **SQLite written inside `Apply`.** Each node's database always matches its FSM. If a write still fails after retries, the node exits. The alternative is silent divergence, and the other two nodes keep quorum while the failed node recovers from the Raft log on restart.
 - **Heartbeats stay out of Raft.** Replicating them would put constant traffic in the log for state that is cheap to rebuild. The cost is that a new leader gives running jobs a fresh timeout window instead of knowing exactly how stale each was.
 - **Idle polls skip the log.** A read-only check avoids proposing a `PollJob` entry when nothing is eligible.
+- **Fencing and deduplication happen inside `Apply`.** A check on the leader before proposing could be out of date by the time the entry commits. Inside `Apply` the decision reads only replicated state, so every node agrees and the result survives failover. The full design is in [docs/FENCING_PLAN.md](docs/FENCING_PLAN.md).
+- **Rescues have their own limit.** Separate from the failure retry limit, so worker crashes unrelated to a job don't use up its retries, and a job that crashes every worker still ends.
 
-## Known limitations
+## Delivery guarantee
 
-- **No worker fencing.** `CompleteJob`, `FailJob` and `SendHeartbeat` carry only a job ID. After a failover or a watchdog requeue, a stale worker can complete a job that was reassigned, so delivery is at-least-once: a job can run more than once.
-- **Heartbeat rescue never increments `retry_count`.** A job that crashes every worker that runs it can loop forever.
-- **No `SubmitJob` idempotency.** A client that retries after a lost response can create a duplicate job.
-- **Simulated jobs only.** Workers sleep and fail at random. There is no real side effect to protect.
+**At-least-once execution, at most one accepted outcome per attempt, and effectively-once effects for effects that go through the effect store.**
+
+- A job is dispatched until it reaches `COMPLETED` or `PERMANENTLY_FAILED`. Runs can overlap (a paused worker may still be running when its job is dispatched again), so the work can run more than once. A job is dispatched at most 6 times: every dispatch ends in a completion, a failure or a rescue, and a job ends on its 4th failure or its 3rd rescue, so the most it can take is 3 failures, 2 rescues and 1 final dispatch.
+- The coordinator accepts a completion or failure only from the job's current attempt. At most one completion is accepted per job, and it is credited to the worker holding the current attempt.
+- An effect written through the effect store is applied at most once per job, and exactly once for every `COMPLETED` job: a worker reports completion only after the effect is in the store.
+- With an idempotency key, a `SubmitJob` that is retried creates exactly one job. Reusing a key with a different payload is refused.
+
+**Exactly-once delivery is not achievable.** A worker can finish the work and die before its report arrives. The coordinator cannot tell that apart from a worker that died before doing the work, so it must run the job again. Effectively-once comes from making the repeat harmless, not from preventing it.
+
+**Limits:**
+
+- It covers only effects that go through the store, keyed by job ID. Logs, metrics, the per-execution record and non-idempotent external calls happen once per run.
+- `PERMANENTLY_FAILED` does not mean "no effect". A run can apply the effect and then die, or a stale run can apply it after the job has failed. The store, not the job status, says whether the effect happened.
+- An applied effect does not imply `COMPLETED`. The store and the coordinator are not updated in one transaction.
+- The effect must depend only on the job. The store keeps whichever run wrote first, and any of them must be acceptable.
+- A submit without a key can still be duplicated, and two such jobs are two effects.
+- Fencing does not stop a stale worker from doing work. It only stops that worker's report from counting.
+
+## Other limitations
+
+- **Simulated jobs only.** Workers sleep and fail at random, and the "effect" is a row in a local SQLite file standing in for a real side effect.
 - **Local demo scale.** The topology is a fixed 3 nodes on localhost, gRPC is plaintext with no authentication, and the queue never evicts finished jobs from memory.
-- **Coordinator and worker `main` packages have no tests.** The queue, FSM, store, cluster and client packages do, and failover has been verified by live runs rather than automated tests.
+- **No rolling upgrades.** New proto fields that an older binary would ignore carry the fencing data, so an upgrade stops the whole cluster first.
+- **Requeued jobs go to the back of the queue, with no backoff after a rescue.**
+- **The worker's `main` package has no tests, and the coordinator's has only one.** The queue, FSM, store, cluster, client and effects packages are tested, and failover and fencing are verified by live runs of the chaos harness.
 - **`stop-system.sh` uses `kill -9`,** so it is a hard stop, not a graceful shutdown.
 
 ## What's next
 
-- Fencing tokens so a stale worker's result is rejected, plus idempotent side effects.
-- A client-supplied idempotency key on `SubmitJob`.
-- A cap on heartbeat rescues so poison-pill jobs end `PERMANENTLY_FAILED`.
-- A chaos harness (paused leaders, paused workers, quorum loss) with automated invariant checks.
+- More chaos scenarios: random worker kills, repeated leader kills, quorum loss, and failover timing over many trials.
 - A worker sweep, plus runs with near-zero job time, to find the coordinator's own throughput ceiling, and Docker Compose packaging.
