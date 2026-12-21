@@ -7,7 +7,8 @@
 //  3. each completed job has exactly one applied effect in the shared store
 //     (the work itself may have run more than once: executions and applied
 //     effects are reported separately);
-//  4. all three nodes are live and their databases hold identical rows.
+//  4. all three nodes are live and their databases hold identical rows;
+//  5. every heartbeat rescue is accounted for by a fault the harness injected.
 //
 // It also fails the run if any process died without the harness killing it.
 //
@@ -69,6 +70,48 @@ var (
 
 var scenarios = map[string]bool{"none": true, "worker-pause": true, "leader-pause": true, "poison": true}
 
+// size is how big a scenario's run is, unless a flag says otherwise.
+type size struct {
+	jobs, workers    int
+	workMin, workMax time.Duration
+	deadline         time.Duration
+}
+
+// scenarioSizes holds every scenario's defaults. A row alone does not make a
+// scenario runnable; it must be in scenarios too.
+var scenarioSizes = map[string]size{
+	"none":         {20, 3, 4 * time.Second, 6 * time.Second, 3 * time.Minute},
+	"worker-pause": {20, 3, 4 * time.Second, 6 * time.Second, 3 * time.Minute},
+	"leader-pause": {20, 3, 4 * time.Second, 6 * time.Second, 3 * time.Minute},
+	// poison holds workers stopped across several reclaims.
+	"poison": {20, 3, 4 * time.Second, 6 * time.Second, 5 * time.Minute},
+
+	"worker-kill":   {500, 4, 1 * time.Second, 3 * time.Second, 12 * time.Minute},
+	"leader-kills":  {200, 4, 1 * time.Second, 3 * time.Second, 6 * time.Minute},
+	"follower-kill": {600, 4, 1 * time.Second, 3 * time.Second, 12 * time.Minute},
+	"quorum-loss":   {100, 4, 1 * time.Second, 3 * time.Second, 6 * time.Minute},
+	"failover-time": {20, 4, 1 * time.Second, 3 * time.Second, 15 * time.Minute},
+}
+
+// applySize fills in every size option whose flag was not given.
+func applySize(o *options, sz size, given map[string]bool) {
+	if !given["jobs"] {
+		o.jobs = sz.jobs
+	}
+	if !given["workers"] {
+		o.workers = sz.workers
+	}
+	if !given["work-min"] {
+		o.workMin = sz.workMin
+	}
+	if !given["work-max"] {
+		o.workMax = sz.workMax
+	}
+	if !given["deadline"] {
+		o.deadline = sz.deadline
+	}
+}
+
 type options struct {
 	root        string
 	scenario    string
@@ -89,15 +132,15 @@ func parseFlags(args []string) (options, error) {
 	fs := flag.NewFlagSet("chaos", flag.ContinueOnError)
 	fs.StringVar(&o.root, "root", ".", "repository root (holds start-system.sh)")
 	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison")
-	fs.IntVar(&o.jobs, "jobs", 20, "jobs to submit")
-	fs.IntVar(&o.workers, "workers", 3, "workers to start")
+	// These five default to the scenario's own size, so they show no default here.
+	fs.IntVar(&o.jobs, "jobs", 0, "jobs to submit (default: the scenario's)")
+	fs.IntVar(&o.workers, "workers", 0, "workers to start (default: the scenario's)")
 	fs.Float64Var(&o.failureRate, "failure-rate", 0, "worker --failure-rate")
-	fs.DurationVar(&o.workMin, "work-min", 4*time.Second, "worker --work-min")
-	fs.DurationVar(&o.workMax, "work-max", 6*time.Second, "worker --work-max")
+	fs.DurationVar(&o.workMin, "work-min", 0, "worker --work-min (default: the scenario's)")
+	fs.DurationVar(&o.workMax, "work-max", 0, "worker --work-max (default: the scenario's)")
 	fs.DurationVar(&o.poll, "poll", 100*time.Millisecond, "how often to poll logs and databases")
-	fs.DurationVar(&o.deadline, "deadline", 3*time.Minute,
-		"after submission, how long every job has to become COMPLETED or PERMANENTLY_FAILED "+
-			"(poison defaults to 5m: it holds workers stopped across several reclaims)")
+	fs.DurationVar(&o.deadline, "deadline", 0,
+		"after submission, how long every job has to become COMPLETED or PERMANENTLY_FAILED (default: the scenario's)")
 	fs.DurationVar(&o.idleTimeout, "idle-timeout", 30*time.Second,
 		"after the jobs are terminal, how long to wait for every worker to go idle")
 	fs.DurationVar(&o.catchUp, "catch-up", 30*time.Second,
@@ -109,6 +152,9 @@ func parseFlags(args []string) (options, error) {
 	if !scenarios[o.scenario] {
 		return o, fmt.Errorf("unknown --scenario %q", o.scenario)
 	}
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	applySize(&o, scenarioSizes[o.scenario], given)
 	if o.jobs < 1 || o.workers < 2 {
 		return o, errors.New("need --jobs >= 1 and --workers >= 2")
 	}
@@ -117,11 +163,6 @@ func parseFlags(args []string) (options, error) {
 		// fresh worker to dispatch to.
 		if o.workers < queue.MaxRescues {
 			return o, fmt.Errorf("--scenario poison needs --workers >= %d (one per rescue)", queue.MaxRescues)
-		}
-		deadlineSet := false
-		fs.Visit(func(f *flag.Flag) { deadlineSet = deadlineSet || f.Name == "deadline" })
-		if !deadlineSet {
-			o.deadline = poisonDefaultDeadline
 		}
 	}
 	return o, nil
@@ -148,6 +189,8 @@ type harness struct {
 	terminalAfter time.Duration
 	workersIdle   bool
 	caughtUp      bool
+
+	outages []outage // every loss of leader or quorum the harness caused, for check 5
 
 	wp *workerPause // set by the worker-pause scenario
 	lp *leaderPause // set by the leader-pause scenario

@@ -173,6 +173,7 @@ type signaler struct {
 
 	mu      sync.Mutex
 	stopped map[int]*proc
+	pauses  []pause // every SIGSTOP sent, for check 5
 }
 
 func newSignaler(logf func(string, ...any)) *signaler {
@@ -206,6 +207,9 @@ func (s *signaler) sendAt(p *proc, sig syscall.Signal) (time.Time, error) {
 	at := time.Now()
 	if err := syscall.Kill(p.pid, sig); err != nil {
 		return time.Time{}, fmt.Errorf("send %s to %s: %w", sigName(sig), p, err)
+	}
+	if sig == syscall.SIGSTOP {
+		s.pauses = append(s.pauses, pause{p: p, at: at, lines: len(readLines(p.log))})
 	}
 	if sig == syscall.SIGCONT || sig == syscall.SIGKILL {
 		// Nothing left to resume. SIGKILL ends even a stopped process.

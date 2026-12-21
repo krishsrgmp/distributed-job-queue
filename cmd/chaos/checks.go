@@ -89,7 +89,7 @@ func (h *harness) gather() *state {
 	return st
 }
 
-// check gathers the settled state, prints a per-job table, and runs the four
+// check gathers the settled state, prints a per-job table, and runs the five
 // invariant checks, then the check that nothing died on its own.
 func (h *harness) check() []result {
 	st := h.gather()
@@ -102,6 +102,7 @@ func (h *harness) check() []result {
 		h.checkAcks(st),
 		h.checkEffects(st),
 		h.checkConsistent(st),
+		h.checkRescues(st),
 		h.checkExits(),
 	}
 }
@@ -143,7 +144,25 @@ func (h *harness) at(unixNano int64) string {
 	return fmt.Sprintf("+%.1fs", time.Unix(0, unixNano).Sub(h.start).Seconds())
 }
 
+// maxFullTable is the largest run whose job table prints every row. Above it
+// only the unusual ones are worth reading.
+const maxFullTable = 50
+
+// unusual reports whether a job did anything but complete on its first attempt
+// with one ack, one effect and one execution.
+func unusual(r row, acks, effects, execs int) bool {
+	return r.Status != pb.JobStatus_COMPLETED || r.Attempt > 1 || r.RetryCount > 0 || r.Rescues > 0 ||
+		acks != 1 || effects != 1 || execs != 1
+}
+
 func (h *harness) printJobTable(st *state) {
+	fmt.Println()
+	for _, l := range h.jobTable(st) {
+		fmt.Println(l)
+	}
+}
+
+func (h *harness) jobTable(st *state) []string {
 	status := map[string]row{}
 	for _, r := range st.ref {
 		status[r.ID] = r
@@ -171,19 +190,30 @@ func (h *harness) printJobTable(st *state) {
 		return strings.Join(xs, ", ")
 	}
 
-	fmt.Println()
-	fmt.Printf("Jobs (status from %s):\n", st.refNode)
-	fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-7s  %-24s  %-24s  %s\n",
-		"job", "status", "retry", "rescues", "attempt", "completion acked to", "effect applied by", "executions")
+	out := []string{
+		fmt.Sprintf("Jobs (status from %s):", st.refNode),
+		fmt.Sprintf("  %-8s  %-18s  %-5s  %-7s  %-7s  %-24s  %-24s  %s",
+			"job", "status", "retry", "rescues", "attempt", "completion acked to", "effect applied by", "executions"),
+	}
+	omitted := 0
 	for _, id := range h.submitted {
 		r, ok := status[id]
+		if len(h.submitted) > maxFullTable && ok && !unusual(r, len(acksBy[id]), len(appliedBy[id]), len(execsBy[id])) {
+			omitted++
+			continue
+		}
 		s, retry, rescues, attempt := "MISSING", "-", "-", "-"
 		if ok {
 			s, retry, rescues, attempt = r.Status.String(), fmt.Sprint(r.RetryCount), fmt.Sprint(r.Rescues), fmt.Sprint(r.Attempt)
 		}
-		fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-7s  %-24s  %-24s  %s\n", short(id), s, retry, rescues, attempt,
-			orNone(acksBy[id]), orNone(appliedBy[id]), orNone(execsBy[id]))
+		out = append(out, fmt.Sprintf("  %-8s  %-18s  %-5s  %-7s  %-7s  %-24s  %-24s  %s", short(id), s, retry, rescues, attempt,
+			orNone(acksBy[id]), orNone(appliedBy[id]), orNone(execsBy[id])))
 	}
+	if omitted > 0 {
+		out = append(out, fmt.Sprintf("  (%d of %d jobs omitted: each COMPLETED on attempt 1 with one ack, one effect and one execution)",
+			omitted, len(h.submitted)))
+	}
+	return out
 }
 
 // execLabel names an execution by worker and attempt, e.g. "worker-1[606b4af3]@a1".

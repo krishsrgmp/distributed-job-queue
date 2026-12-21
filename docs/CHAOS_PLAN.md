@@ -96,8 +96,8 @@ Stages 1-3 cover the same ground.
 
 ### 0c. Check 5, defaults and the job table
 
-- **Defaults** come from one table per scenario. A flag given explicitly always wins, as `poison`
-  does today for `--deadline`.
+- **Defaults** come from one table per scenario (`scenarioSizes`). A flag given explicitly always
+  wins. The table already holds the scenarios below, but each is refused until its stage adds it.
 
 | Scenario | Jobs | Workers | Work | Deadline |
 |---|---|---|---|---|
@@ -122,15 +122,23 @@ Stages 1-3 cover the same ground.
 
 | Cause | Evidence required |
 |---|---|
-| Worker killed holding it | The last job the killed worker's log shows received is that attempt, with no "coordinator acknowledged" line and no "already resolved" line for it |
+| Worker killed holding it | The last job the killed worker's log shows received is that attempt, with no line ending its hold: "coordinator acknowledged", "already resolved", `CompleteJob error` or "abandoning" |
 | Worker killed mid-poll | No worker logged receiving it, and the leader dispatched it within 2 s of killing a worker that held nothing |
-| Worker paused holding it | The harness had that worker under SIGSTOP (`worker-pause`, `poison`) |
+| Worker paused holding it | The harness put that worker under SIGSTOP while its log showed it holding that attempt (`worker-pause`, `poison`) |
 | Poll reply lost in an outage | No worker logged receiving it, and it was dispatched during or just before an outage. If the leader died before logging the dispatch, the requeue must come 10-20 s after the latest "became leader" line before it, and that election must follow an outage |
-| Report lost or late in an outage | A live worker held it, logged `CompleteJob error` or `already resolved` for that attempt, and was reporting during an outage |
+| Report lost or late in an outage | A worker held it, logged `CompleteJob error`, `FailJob error` or `already resolved` for that attempt, and was reporting during an outage |
 
 An outage runs from killing or stopping the leader, or losing quorum, until the next "became
 leader". One worker kill explains at most one rescue. Anything unmatched **fails**, with every log
-line for that job.
+line for that job. So does a rescue that fits two causes, since one of them must be wrong.
+
+A scenario calls `startOutage` just before the signal that causes one. It records how long each
+coordinator log is, and the outage ends at the first "became leader" line past that point. Times
+alone could not tell that line from an earlier election's when an election and the next kill fall in
+the same second. SIGSTOPs are recorded by the signaler, and kills on the `proc`.
+
+A worker that logged `CompleteJob error` had already given up on the job, so a kill just after that
+did not cause the rescue. Counting it as "killed holding it" would also make it fit two causes.
 
 "Latest" matters in `leader-kills`. A job orphaned by one leader kill can still be waiting when the
 next leader is elected, and its deadline then starts again. The node that logs the requeue is the
@@ -149,6 +157,10 @@ between the dispatch committing and its "received" line would look unexplained.
 killed worker whose log ends at "completed successfully" (still held the attempt); one whose log
 ends at "already resolved" (did not); an unexplained rescue; one kill claimed by two rescues; bad
 arithmetic; a capped job explained and unexplained; table filtering; defaults against explicit flags.
+Check 5 was also replayed on the logs of 0b's smoke run, which has a worker killed holding a job and
+one killed mid-poll: it named both, and failed when one kill was withheld. The live runs below only
+produce the *paused* cause. Killed workers are first checked live in Stage 1, and outages in
+Stage 2.
 **Live:** `none`, `worker-pause`, `leader-pause` and `poison`, once each, pass all five checks.
 
 ---
@@ -178,6 +190,8 @@ results give measured counts only.
   restart the old node, `proveCaughtUp` on all three nodes, then start the next kill.
 - **Report:** each round's old and new leader, time to the new leader's log line, catch-up time,
   whether jobs were in flight, and any rescue with no worker dead (reported, not failed).
+- **Timing catch-up:** measure it from the restart. `proveCaughtUp` logs the time from its marker's
+  submit, which leaves out the node's startup and any wait before the submit.
 - **Pass:** checks 1-5, five kills, and catch-up proved before each next kill.
 
 ### Stage 3: `follower-kill`
@@ -193,7 +207,8 @@ This is the only scenario that restarts a node from a snapshot, so it waits for 
 - **Pass:** checks 1-5; `fsm: restored N job(s) from snapshot` in the follower's log after the
   restart; no new "became leader" or "lost leadership" line on any node; and jobs still completing
   while the follower was down.
-- **Report:** the snapshot index, the number of jobs restored and the catch-up time.
+- **Report:** the snapshot index, the number of jobs restored and the catch-up time. As in Stage 2,
+  measure catch-up from the restart, not from the time `proveCaughtUp` logs.
 
 ### Stage 4: `quorum-loss`
 
@@ -292,7 +307,7 @@ before it starts.
 |---|---|---|
 | 0a | `internal/queue`, `internal/client`, `coordinator/main.go`, tests, `FENCING_PLAN.md` | `none` |
 | 0b | `cmd/chaos/spawn.go`, `procs.go`, `leader_pause.go`, `main.go`, `checks.go` | `none`, `leader-pause`, one-off smoke run |
-| 0c | `cmd/chaos/rescues.go`, `checks.go`, `main.go` | all four existing scenarios |
+| 0c | `cmd/chaos/rescues.go`, `checks.go`, `main.go`, `procs.go`, `leader_pause.go` | all four existing scenarios |
 | 1 | `cmd/chaos/worker_kill.go` | `worker-kill`; first a short one with `--jobs 60` |
 | 2 | `cmd/chaos/leader_kills.go` | `leader-kills` |
 | 3 | `cmd/chaos/follower_kill.go` | `follower-kill` |

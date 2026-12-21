@@ -131,6 +131,7 @@ func (h *harness) runLeaderPause(ctx context.Context) error {
 	}
 
 	// 2. Stop the leader.
+	h.startOutage("leader " + leader.node + " paused")
 	if err := h.sig.send(leader, syscall.SIGSTOP); err != nil {
 		return err
 	}

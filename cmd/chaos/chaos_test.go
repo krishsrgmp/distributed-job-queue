@@ -237,8 +237,8 @@ func TestPoisonFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
-	if o.deadline != poisonDefaultDeadline {
-		t.Fatalf("default poison deadline = %s, want %s", o.deadline, poisonDefaultDeadline)
+	if o.deadline != 5*time.Minute {
+		t.Fatalf("default poison deadline = %s, want 5m", o.deadline)
 	}
 	o, err = parseFlags([]string{"--scenario", "poison", "--deadline", "2m"})
 	if err != nil || o.deadline != 2*time.Minute {

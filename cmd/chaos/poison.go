@@ -23,12 +23,10 @@ import (
 // because P is no longer RUNNING. That shows the cap working live, and also
 // guarantee limit (b): a PERMANENTLY_FAILED job may still have applied its
 // effect.
-const (
-	poisonDefaultDeadline = 5 * time.Minute
-	// poisonTimeout bounds the whole fault: MaxRescues rounds of a ~15 s
-	// reclaim plus however long P waits behind other jobs each time.
-	poisonTimeout = 4 * time.Minute
-)
+
+// poisonTimeout bounds the whole fault: MaxRescues rounds of a ~15 s reclaim
+// plus however long P waits behind other jobs each time.
+const poisonTimeout = 4 * time.Minute
 
 // poisonPause is one dispatch of P, caught and stopped mid-job.
 type poisonPause struct {

@@ -153,24 +153,28 @@ func (h *harness) reportWorkerPause() {
 func (h *harness) printJobLogLines(job string) {
 	fmt.Println()
 	fmt.Println("  Log lines mentioning the job:")
-	for _, w := range h.cl.workers {
-		lines := linesWith(w.log, job)
+	for _, l := range h.jobLogLines(job) {
+		fmt.Printf("  %s\n", l)
+	}
+}
+
+func (h *harness) jobLogLines(job string) []string {
+	var out []string
+	add := func(label string, p *proc) {
+		lines := linesWith(p.log, job)
 		if len(lines) == 0 {
-			continue
+			return
 		}
-		fmt.Printf("  %s (%s):\n", h.workerLabel(w), h.rel(w.log))
+		out = append(out, fmt.Sprintf("%s (%s):", label, h.rel(p.log)))
 		for _, l := range lines {
-			fmt.Printf("    %s\n", l)
+			out = append(out, "  "+l)
 		}
+	}
+	for _, w := range h.cl.workers {
+		add(h.workerLabel(w), w)
 	}
 	for _, c := range h.cl.coords {
-		lines := linesWith(c.log, job)
-		if len(lines) == 0 {
-			continue
-		}
-		fmt.Printf("  %s (%s):\n", c.role, h.rel(c.log))
-		for _, l := range lines {
-			fmt.Printf("    %s\n", l)
-		}
+		add(c.role, c)
 	}
+	return out
 }
