@@ -31,6 +31,19 @@ message Job {
   // sent none. Kept on the job so snapshots and the database carry it and a
   // node that catches up still recognises a retried submit.
   string    idempotency_key = 7;
+
+  // rescue_count counts heartbeat rescues: times the watchdog reclaimed the
+  // job because the worker running it went silent. It is a separate budget
+  // from retry_count (which counts reported failures), so worker crashes
+  // unrelated to the job don't burn its failure budget, and vice versa. The
+  // rescue that reaches the cap marks the job PERMANENTLY_FAILED instead of
+  // requeueing it, so a job that kills every worker that runs it stops.
+  int32     rescue_count = 8;
+
+  // failure_reason says why the job last failed: the worker's reason for a
+  // reported failure, or why the watchdog gave up on it. Empty if it never
+  // failed.
+  string    failure_reason = 9;
 }
 
 message SubmitJobRequest {

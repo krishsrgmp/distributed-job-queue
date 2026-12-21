@@ -19,7 +19,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     retry_count INTEGER NOT NULL DEFAULT 0,
     run_after   INTEGER NOT NULL DEFAULT 0,
     attempt     INTEGER NOT NULL DEFAULT 0,
-    idempotency_key TEXT NOT NULL DEFAULT ''
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    rescue_count INTEGER NOT NULL DEFAULT 0,
+    failure_reason TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
 `
@@ -34,6 +36,8 @@ var addedColumns = []struct{ name, def string }{
 	// job, and a constraint that fired here would make persist fatal on every
 	// node at once.
 	{"idempotency_key", "TEXT NOT NULL DEFAULT ''"},
+	{"rescue_count", "INTEGER NOT NULL DEFAULT 0"},
+	{"failure_reason", "TEXT NOT NULL DEFAULT ''"},
 }
 
 // maxOpenConns bounds the connection pool. WAL mode allows one writer
@@ -127,23 +131,27 @@ func (s *Store) Close() error {
 // ignored (useful when replaying an in-memory queue after a restart).
 func (s *Store) Save(job *pb.Job) error {
 	const q = `
-		INSERT OR IGNORE INTO jobs (id, payload, status, retry_count, run_after, attempt, idempotency_key)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`
+		INSERT OR IGNORE INTO jobs (id, payload, status, retry_count, run_after, attempt, idempotency_key,
+		                            rescue_count, failure_reason)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 	if _, err := s.db.Exec(q, job.Id, job.Payload, int32(job.Status), job.RetryCount, job.RunAfter, job.Attempt,
-		job.IdempotencyKey); err != nil {
+		job.IdempotencyKey, job.RescueCount, job.FailureReason); err != nil {
 		return fmt.Errorf("store: save job %q: %w", job.Id, err)
 	}
 	return nil
 }
 
-// UpdateStatus writes the current status, retry_count, run_after and attempt
-// for an existing job. The payload and idempotency key never change after
-// submit, so Save writes them once and this leaves them alone.
+// UpdateStatus writes everything about an existing job that changes after
+// submit: status, retry_count, run_after, attempt, rescue_count and
+// failure_reason. The payload and idempotency key never change after submit,
+// so Save writes them once and this leaves them alone.
 func (s *Store) UpdateStatus(job *pb.Job) error {
-	const q = `UPDATE jobs SET status = ?, retry_count = ?, run_after = ?, attempt = ? WHERE id = ?`
+	const q = `UPDATE jobs SET status = ?, retry_count = ?, run_after = ?, attempt = ?,
+		rescue_count = ?, failure_reason = ? WHERE id = ?`
 
-	res, err := s.db.Exec(q, int32(job.Status), job.RetryCount, job.RunAfter, job.Attempt, job.Id)
+	res, err := s.db.Exec(q, int32(job.Status), job.RetryCount, job.RunAfter, job.Attempt,
+		job.RescueCount, job.FailureReason, job.Id)
 	if err != nil {
 		return fmt.Errorf("store: update job %q: %w", job.Id, err)
 	}
@@ -172,8 +180,9 @@ func (s *Store) ReplaceAll(jobs []*pb.Job) error {
 	}
 
 	const q = `
-		INSERT INTO jobs (id, payload, status, retry_count, run_after, attempt, idempotency_key)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`
+		INSERT INTO jobs (id, payload, status, retry_count, run_after, attempt, idempotency_key,
+		                  rescue_count, failure_reason)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	stmt, err := tx.Prepare(q)
 	if err != nil {
 		return fmt.Errorf("store: replace all: prepare: %w", err)
@@ -182,7 +191,7 @@ func (s *Store) ReplaceAll(jobs []*pb.Job) error {
 
 	for _, job := range jobs {
 		if _, err := stmt.Exec(job.Id, job.Payload, int32(job.Status), job.RetryCount, job.RunAfter, job.Attempt,
-			job.IdempotencyKey); err != nil {
+			job.IdempotencyKey, job.RescueCount, job.FailureReason); err != nil {
 			return fmt.Errorf("store: replace all: insert %q: %w", job.Id, err)
 		}
 	}
@@ -195,7 +204,8 @@ func (s *Store) ReplaceAll(jobs []*pb.Job) error {
 
 // GetByID fetches a single job. Returns (nil, nil) when not found.
 func (s *Store) GetByID(id string) (*pb.Job, error) {
-	const q = `SELECT id, payload, status, retry_count, run_after, attempt, idempotency_key FROM jobs WHERE id = ?`
+	const q = `SELECT id, payload, status, retry_count, run_after, attempt, idempotency_key,
+		rescue_count, failure_reason FROM jobs WHERE id = ?`
 
 	row := s.db.QueryRow(q, id)
 	job, err := scanJob(row)
@@ -212,7 +222,8 @@ func (s *Store) GetByID(id string) (*pb.Job, error) {
 // ordered by rowid so the original insertion order is preserved.
 func (s *Store) GetUnfinished() ([]*pb.Job, error) {
 	const q = `
-		SELECT id, payload, status, retry_count, run_after, attempt, idempotency_key
+		SELECT id, payload, status, retry_count, run_after, attempt, idempotency_key,
+		       rescue_count, failure_reason
 		FROM   jobs
 		WHERE  status IN (?, ?)
 		ORDER  BY rowid`
@@ -247,7 +258,8 @@ func scanJob(s scanner) (*pb.Job, error) {
 		j      pb.Job
 		status int32
 	)
-	if err := s.Scan(&j.Id, &j.Payload, &status, &j.RetryCount, &j.RunAfter, &j.Attempt, &j.IdempotencyKey); err != nil {
+	if err := s.Scan(&j.Id, &j.Payload, &status, &j.RetryCount, &j.RunAfter, &j.Attempt, &j.IdempotencyKey,
+		&j.RescueCount, &j.FailureReason); err != nil {
 		return nil, err
 	}
 	j.Status = pb.JobStatus(status)

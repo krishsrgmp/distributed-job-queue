@@ -23,6 +23,7 @@
 //	go run ./cmd/chaos --scenario none
 //	go run ./cmd/chaos --scenario worker-pause
 //	go run ./cmd/chaos --scenario leader-pause
+//	go run ./cmd/chaos --scenario poison
 //
 // Each run wipes data/ and logs/ before starting the cluster.
 package main
@@ -46,6 +47,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"job-queue/internal/client"
+	"job-queue/internal/queue"
 )
 
 // Exit codes.
@@ -58,7 +60,7 @@ const (
 // coordinatorAddrs matches start-system.sh's fixed topology.
 var coordinatorAddrs = []string{"127.0.0.1:50051", "127.0.0.1:50052", "127.0.0.1:50053"}
 
-var scenarios = map[string]bool{"none": true, "worker-pause": true, "leader-pause": true}
+var scenarios = map[string]bool{"none": true, "worker-pause": true, "leader-pause": true, "poison": true}
 
 type options struct {
 	root        string
@@ -79,7 +81,7 @@ func parseFlags(args []string) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("chaos", flag.ContinueOnError)
 	fs.StringVar(&o.root, "root", ".", "repository root (holds start-system.sh)")
-	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause")
+	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison")
 	fs.IntVar(&o.jobs, "jobs", 20, "jobs to submit")
 	fs.IntVar(&o.workers, "workers", 3, "workers to start")
 	fs.Float64Var(&o.failureRate, "failure-rate", 0, "worker --failure-rate")
@@ -87,7 +89,8 @@ func parseFlags(args []string) (options, error) {
 	fs.DurationVar(&o.workMax, "work-max", 6*time.Second, "worker --work-max")
 	fs.DurationVar(&o.poll, "poll", 100*time.Millisecond, "how often to poll logs and databases")
 	fs.DurationVar(&o.deadline, "deadline", 3*time.Minute,
-		"after submission, how long every job has to become COMPLETED or PERMANENTLY_FAILED")
+		"after submission, how long every job has to become COMPLETED or PERMANENTLY_FAILED "+
+			"(poison defaults to 5m: it holds workers stopped across several reclaims)")
 	fs.DurationVar(&o.idleTimeout, "idle-timeout", 30*time.Second,
 		"after the jobs are terminal, how long to wait for every worker to go idle")
 	fs.DurationVar(&o.catchUp, "catch-up", 30*time.Second,
@@ -101,6 +104,18 @@ func parseFlags(args []string) (options, error) {
 	}
 	if o.jobs < 1 || o.workers < 2 {
 		return o, errors.New("need --jobs >= 1 and --workers >= 2")
+	}
+	if o.scenario == "poison" {
+		// Every worker that runs the job stays stopped, so each rescue needs a
+		// fresh worker to dispatch to.
+		if o.workers < queue.MaxRescues {
+			return o, fmt.Errorf("--scenario poison needs --workers >= %d (one per rescue)", queue.MaxRescues)
+		}
+		deadlineSet := false
+		fs.Visit(func(f *flag.Flag) { deadlineSet = deadlineSet || f.Name == "deadline" })
+		if !deadlineSet {
+			o.deadline = poisonDefaultDeadline
+		}
 	}
 	return o, nil
 }
@@ -129,6 +144,7 @@ type harness struct {
 
 	wp *workerPause // set by the worker-pause scenario
 	lp *leaderPause // set by the leader-pause scenario
+	pr *poisonRun   // set by the poison scenario
 }
 
 func (h *harness) logf(format string, args ...any) {
@@ -204,6 +220,10 @@ func (h *harness) execute(ctx context.Context) error {
 		}
 	case "leader-pause":
 		if err := h.runLeaderPause(ctx); err != nil {
+			return err
+		}
+	case "poison":
+		if err := h.runPoison(ctx); err != nil {
 			return err
 		}
 	}

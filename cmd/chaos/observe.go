@@ -101,11 +101,13 @@ type row struct {
 	RunAfter   int64
 	Attempt    int32
 	Key        string // the submit idempotency key
+	Rescues    int32  // heartbeat rescues
+	Reason     string // why the job last failed
 }
 
 func (r row) String() string {
-	return fmt.Sprintf("%s payload=%q status=%s retry_count=%d run_after=%d attempt=%d key=%s",
-		r.ID, r.Payload, r.Status, r.RetryCount, r.RunAfter, r.Attempt, r.Key)
+	return fmt.Sprintf("%s payload=%q status=%s retry_count=%d run_after=%d attempt=%d key=%s rescues=%d reason=%q",
+		r.ID, r.Payload, r.Status, r.RetryCount, r.RunAfter, r.Attempt, r.Key, r.Rescues, r.Reason)
 }
 
 // snapshot reads every row of one node's database, sorted by job id.
@@ -116,7 +118,8 @@ func snapshot(path string) ([]row, error) {
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`SELECT id, payload, status, retry_count, run_after, attempt, idempotency_key FROM jobs ORDER BY id`)
+	rows, err := db.Query(`SELECT id, payload, status, retry_count, run_after, attempt, idempotency_key,
+		rescue_count, failure_reason FROM jobs ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +129,8 @@ func snapshot(path string) ([]row, error) {
 	for rows.Next() {
 		var r row
 		var status int32
-		if err := rows.Scan(&r.ID, &r.Payload, &status, &r.RetryCount, &r.RunAfter, &r.Attempt, &r.Key); err != nil {
+		if err := rows.Scan(&r.ID, &r.Payload, &status, &r.RetryCount, &r.RunAfter, &r.Attempt, &r.Key,
+			&r.Rescues, &r.Reason); err != nil {
 			return nil, err
 		}
 		r.Status = pb.JobStatus(status)
@@ -167,7 +171,8 @@ func equalRows(a, b []row) bool {
 	for i := range a {
 		if a[i].ID != b[i].ID || !bytes.Equal(a[i].Payload, b[i].Payload) ||
 			a[i].Status != b[i].Status || a[i].RetryCount != b[i].RetryCount ||
-			a[i].RunAfter != b[i].RunAfter || a[i].Attempt != b[i].Attempt || a[i].Key != b[i].Key {
+			a[i].RunAfter != b[i].RunAfter || a[i].Attempt != b[i].Attempt || a[i].Key != b[i].Key ||
+			a[i].Rescues != b[i].Rescues || a[i].Reason != b[i].Reason {
 			return false
 		}
 	}

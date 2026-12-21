@@ -168,12 +168,20 @@ func (f *FSM) applyFail(cmd *pb.Command) any {
 	return job
 }
 
-// applyRequeueStale returns the ids actually requeued, which may be fewer than
-// requested: a job can be completed by its worker between the leader's stale
-// scan and this entry being applied. That is expected, and skipping it is
-// deterministic because the queue state is identical on every replica.
+// RequeueResult is what a CMD_REQUEUE_STALE entry returns to the leader: which
+// of the requested jobs went back to PENDING, and which reached the rescue
+// cap and were marked PERMANENTLY_FAILED instead.
+type RequeueResult struct {
+	Requeued []string
+	Failed   []string
+}
+
+// applyRequeueStale may act on fewer jobs than requested: a job can be
+// completed by its worker between the leader's stale scan and this entry being
+// applied. That is expected, and skipping it is deterministic because the
+// queue state is identical on every replica.
 func (f *FSM) applyRequeueStale(cmd *pb.Command) any {
-	requeued := make([]string, 0, len(cmd.Ids))
+	res := &RequeueResult{Requeued: []string{}, Failed: []string{}}
 	for _, id := range cmd.Ids {
 		if err := f.q.RequeueStaleAt(id, cmd.NowUnix); err != nil {
 			continue
@@ -183,9 +191,13 @@ func (f *FSM) applyRequeueStale(cmd *pb.Command) any {
 			continue
 		}
 		f.persist("requeue job "+id, func() error { return f.s.UpdateStatus(job) })
-		requeued = append(requeued, id)
+		if job.Status == pb.JobStatus_PERMANENTLY_FAILED {
+			res.Failed = append(res.Failed, id)
+		} else {
+			res.Requeued = append(res.Requeued, id)
+		}
 	}
-	return requeued
+	return res
 }
 
 // persist runs a database write that must not be allowed to fail silently.

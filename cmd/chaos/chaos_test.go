@@ -6,6 +6,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"job-queue/internal/effects"
 	pb "job-queue/proto"
@@ -226,5 +227,36 @@ func TestDiffRows(t *testing.T) {
 	}
 	if d := diffRows(a, b); len(d) != 3 { // two lines for job 2, one for job 3
 		t.Fatalf("diff = %v", d)
+	}
+}
+
+// poison holds every worker that runs its job, so it needs one worker per
+// rescue, and it gets a longer default deadline unless one is given.
+func TestPoisonFlags(t *testing.T) {
+	o, err := parseFlags([]string{"--scenario", "poison"})
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if o.deadline != poisonDefaultDeadline {
+		t.Fatalf("default poison deadline = %s, want %s", o.deadline, poisonDefaultDeadline)
+	}
+	o, err = parseFlags([]string{"--scenario", "poison", "--deadline", "2m"})
+	if err != nil || o.deadline != 2*time.Minute {
+		t.Fatalf("explicit --deadline not kept: %s, %v", o.deadline, err)
+	}
+	if _, err := parseFlags([]string{"--scenario", "poison", "--workers", "2"}); err == nil {
+		t.Fatal("poison with 2 workers was accepted")
+	}
+	if o, _ := parseFlags([]string{"--scenario", "worker-pause"}); o.deadline != 3*time.Minute {
+		t.Fatalf("worker-pause deadline changed to %s", o.deadline)
+	}
+}
+
+func TestEqualRowsComparesRescuesAndReason(t *testing.T) {
+	a := []row{{ID: "1", Status: pb.JobStatus_PERMANENTLY_FAILED, Rescues: 3, Reason: "abandoned"}}
+	b := []row{{ID: "1", Status: pb.JobStatus_PERMANENTLY_FAILED, Rescues: 2, Reason: "abandoned"}}
+	c := []row{{ID: "1", Status: pb.JobStatus_PERMANENTLY_FAILED, Rescues: 3, Reason: "other"}}
+	if equalRows(a, b) || equalRows(a, c) {
+		t.Fatal("rows differing in rescues or reason compared equal")
 	}
 }

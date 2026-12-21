@@ -43,6 +43,20 @@ func staleAttempt(job *pb.Job, attempt int32) error {
 // PERMANENTLY_FAILED. A job may run at most maxRetries+1 times.
 const maxRetries = 3
 
+// MaxRescues is how many heartbeat rescues a job can take: the rescue that
+// brings RescueCount to MaxRescues marks the job PERMANENTLY_FAILED instead of
+// requeueing it. Without a cap, a job that crashes every worker that runs it
+// (a poison pill) would be rescued and redispatched forever.
+//
+// Together with maxRetries this bounds dispatches: every dispatch ends in a
+// completion, a reported failure or a rescue, and a job ends on its 4th
+// failure or its 3rd rescue, so it is dispatched at most 3 + 2 + 1 = 6 times.
+//
+// It is part of the replicated state machine's rules, like maxRetries:
+// changing it is a full-cluster upgrade, never a rolling one, or replicas
+// would disagree about which rescue ends a job.
+const MaxRescues = 3
+
 // Queue is a FIFO, thread-safe in-memory job queue.
 //
 // jobs and order are replicated state: every mutation reaches them through a
@@ -313,7 +327,8 @@ func (q *Queue) Get(id string) (*pb.Job, error) {
 // job is marked PERMANENTLY_FAILED (terminal — it is never retried again).
 // Otherwise the job goes back to PENDING with RunAfter set to now + 2^n
 // seconds (n = the new RetryCount) and is re-added to the scan order, since
-// Poll() only considers jobs present in that order.
+// Poll() only considers jobs present in that order. The worker's reason is
+// kept in FailureReason.
 // Convenience wrapper — reads the clock. See FailAt.
 func (q *Queue) Fail(id string, attempt int32, reason string) error {
 	return q.FailAt(id, attempt, reason, time.Now().Unix())
@@ -346,7 +361,7 @@ func (q *Queue) FailAt(id string, attempt int32, reason string, now int64) error
 
 	delete(q.heartbeats, id)
 	job.RetryCount++
-	_ = reason // persisted by callers / future store layer
+	job.FailureReason = reason
 
 	if job.RetryCount > maxRetries {
 		job.Status = pb.JobStatus_PERMANENTLY_FAILED
@@ -410,6 +425,11 @@ func (q *Queue) StaleRunningJobs(timeout time.Duration) []string {
 // did (e.g. it crashed or lost connectivity). Attempt is left alone too: the
 // reclaimed lease is dead because the job is no longer RUNNING, and the next
 // dispatch issues a new attempt.
+//
+// It does count the rescue, in RescueCount. The rescue that reaches
+// MaxRescues marks the job PERMANENTLY_FAILED, with a FailureReason saying
+// so, instead of requeueing it. Callers tell the two outcomes apart by the
+// job's status afterwards.
 // Convenience wrapper — reads the clock. See RequeueStaleAt.
 func (q *Queue) RequeueStale(id string) error {
 	return q.RequeueStaleAt(id, time.Now().Unix())
@@ -431,10 +451,20 @@ func (q *Queue) RequeueStaleAt(id string, now int64) error {
 		return ErrBadTransition
 	}
 
+	delete(q.heartbeats, id)
+	job.RescueCount++
+	if job.RescueCount >= MaxRescues {
+		// Built only from replicated values, so every replica stores the same
+		// reason byte for byte.
+		job.Status = pb.JobStatus_PERMANENTLY_FAILED
+		job.FailureReason = fmt.Sprintf("abandoned: %d workers stopped heartbeating (last attempt %d)",
+			job.RescueCount, job.Attempt)
+		return nil
+	}
+
 	job.Status = pb.JobStatus_PENDING
 	job.RunAfter = now
 	q.order = append(q.order, id)
-	delete(q.heartbeats, id)
 	return nil
 }
 

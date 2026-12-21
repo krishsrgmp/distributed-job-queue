@@ -90,7 +90,8 @@ func TestOpenAddsPhase2ColumnsToAnOldDatabase(t *testing.T) {
 		}
 		want := &pb.Job{Id: "legacy", Payload: []byte("p"), Status: pb.JobStatus_RUNNING, RetryCount: 2, RunAfter: 42}
 		if round == 2 {
-			want.Attempt = 7 // written in round 1
+			// written in round 1
+			want.Attempt, want.RescueCount, want.FailureReason = 7, 1, "boom"
 		}
 		if !proto.Equal(got, want) {
 			t.Fatalf("round %d: legacy row:\n got  %v\n want %v", round, got, want)
@@ -98,6 +99,8 @@ func TestOpenAddsPhase2ColumnsToAnOldDatabase(t *testing.T) {
 
 		if round == 1 {
 			got.Attempt = 7
+			got.RescueCount = 1
+			got.FailureReason = "boom"
 			if err := st.UpdateStatus(got); err != nil {
 				t.Fatalf("UpdateStatus on a migrated row: %v", err)
 			}
@@ -134,5 +137,36 @@ func TestIdempotencyKeyIsWrittenOnceAndKept(t *testing.T) {
 	}
 	if got, _ := st.GetByID("b"); got == nil || got.IdempotencyKey != "key-2" {
 		t.Fatalf("after ReplaceAll: %v, want key-2", got)
+	}
+}
+
+// rescue_count and failure_reason change after submit, so UpdateStatus must
+// write them; Save and ReplaceAll must carry them too.
+func TestRescueCountAndFailureReasonRoundTrip(t *testing.T) {
+	st := openTemp(t)
+
+	if err := st.Save(&pb.Job{Id: "a", Payload: []byte("p")}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	failed := &pb.Job{Id: "a", Status: pb.JobStatus_PERMANENTLY_FAILED, Attempt: 3, RescueCount: 3,
+		FailureReason: "abandoned: 3 workers stopped heartbeating (last attempt 3)"}
+	if err := st.UpdateStatus(failed); err != nil {
+		t.Fatalf("UpdateStatus: %v", err)
+	}
+	got, _ := st.GetByID("a")
+	if got.RescueCount != 3 || got.FailureReason != failed.FailureReason {
+		t.Fatalf("after UpdateStatus: rescues=%d reason=%q", got.RescueCount, got.FailureReason)
+	}
+
+	snap := []*pb.Job{{Id: "b", Payload: []byte("q"), Status: pb.JobStatus_PENDING, RetryCount: 1, RescueCount: 2, FailureReason: "boom"}}
+	if err := st.ReplaceAll(snap); err != nil {
+		t.Fatalf("ReplaceAll: %v", err)
+	}
+	unfinished, err := st.GetUnfinished()
+	if err != nil {
+		t.Fatalf("GetUnfinished: %v", err)
+	}
+	if len(unfinished) != 1 || !proto.Equal(unfinished[0], snap[0]) {
+		t.Fatalf("after ReplaceAll: %v, want %v", unfinished, snap[0])
 	}
 }

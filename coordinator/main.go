@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/hashicorp/raft"
 	"google.golang.org/grpc"
@@ -186,6 +187,22 @@ func (s *server) SubmitJob(_ context.Context, req *pb.SubmitJobRequest) (*pb.Sub
 	return &pb.SubmitJobResponse{Id: res.Job.Id, Deduplicated: res.Deduplicated}, nil
 }
 
+// maxFailureReason bounds the reason a FailJob stores on the job.
+const maxFailureReason = 512
+
+// truncateUTF8 cuts s to at most n bytes without splitting a multi-byte
+// character, so a stored reason is always valid UTF-8 (which proto3 strings
+// require).
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 // maxIdempotencyKey bounds a client's key. Keys live in every job row and every
 // snapshot for good, so an unbounded one would be a way to bloat both.
 const maxIdempotencyKey = 256
@@ -253,7 +270,9 @@ func (s *server) FailJob(_ context.Context, req *pb.FailJobRequest) (*pb.FailJob
 		return nil, errNoAttempt
 	}
 
-	data, err := fsm.EncodeFail(req.Id, req.Attempt, req.Reason)
+	// The reason is stored on the job in every replica and every snapshot, so
+	// it is bounded rather than taken at whatever length a worker sends.
+	data, err := fsm.EncodeFail(req.Id, req.Attempt, truncateUTF8(req.Reason, maxFailureReason))
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
@@ -421,9 +440,21 @@ func (s *server) watchStaleJobs(stop <-chan struct{}) {
 			continue
 		}
 
-		if requeued, ok := resp.([]string); ok && len(requeued) > 0 {
+		res, ok := resp.(*fsm.RequeueResult)
+		if !ok {
+			log.Printf("coordinator: WARNING — requeue returned unexpected result %T", resp)
+			continue
+		}
+		if len(res.Requeued) > 0 {
 			log.Printf("coordinator: requeued %d job(s) with no heartbeat for %s+: %v",
-				len(requeued), heartbeatTimeout, requeued)
+				len(res.Requeued), heartbeatTimeout, res.Requeued)
+		}
+		for _, id := range res.Failed {
+			reason := "(reason unavailable)"
+			if job, err := s.q.Get(id); err == nil {
+				reason = job.FailureReason
+			}
+			log.Printf("coordinator: job %s PERMANENTLY_FAILED: %s", id, reason)
 		}
 	}
 }

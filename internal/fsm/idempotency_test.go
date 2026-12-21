@@ -52,8 +52,8 @@ func TestSubmitDedupSameKeyGivesOneJobOnEveryReplica(t *testing.T) {
 	wantSubmit(t, results[3], "job-d", false)
 
 	want := []string{
-		"job-a status=0 retry=0 run_after=0 attempt=0 key=key-1",
-		"job-d status=0 retry=0 run_after=0 attempt=0 key=",
+		`job-a status=0 retry=0 run_after=0 attempt=0 key=key-1 rescues=0 reason=""`,
+		`job-d status=0 retry=0 run_after=0 attempt=0 key= rescues=0 reason=""`,
 	}
 	if diff := diffLines(want, dumpDB(t, db1)); diff != "" {
 		t.Fatalf("replica 1 database:\n%s", diff)
@@ -83,7 +83,7 @@ func TestSubmitDedupSurvivesSnapshotRestore(t *testing.T) {
 	results := applyAll(target, [][]byte{submitCmd(t, "job-b", "key-1", "p")})
 	wantSubmit(t, results[0], "job-a", true)
 
-	if rows := dumpDB(t, targetDB); len(rows) != 1 || rows[0] != "job-a status=0 retry=0 run_after=0 attempt=0 key=key-1" {
+	if rows := dumpDB(t, targetDB); len(rows) != 1 || rows[0] != `job-a status=0 retry=0 run_after=0 attempt=0 key=key-1 rescues=0 reason=""` {
 		t.Fatalf("restored database = %v, want only job-a with its key", rows)
 	}
 }

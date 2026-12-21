@@ -67,7 +67,8 @@ func dumpDB(t *testing.T, path string) []string {
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`SELECT id, status, retry_count, run_after, attempt, idempotency_key FROM jobs ORDER BY id`)
+	rows, err := db.Query(`SELECT id, status, retry_count, run_after, attempt, idempotency_key,
+		rescue_count, failure_reason FROM jobs ORDER BY id`)
 	if err != nil {
 		t.Fatalf("query %s: %v", path, err)
 	}
@@ -76,14 +77,14 @@ func dumpDB(t *testing.T, path string) []string {
 	var out []string
 	for rows.Next() {
 		var (
-			id, key                          string
-			status, retry, runAfter, attempt int64
+			id, key, reason                           string
+			status, retry, runAfter, attempt, rescues int64
 		)
-		if err := rows.Scan(&id, &status, &retry, &runAfter, &attempt, &key); err != nil {
+		if err := rows.Scan(&id, &status, &retry, &runAfter, &attempt, &key, &rescues, &reason); err != nil {
 			t.Fatalf("scan: %v", err)
 		}
-		out = append(out, fmt.Sprintf("%s status=%d retry=%d run_after=%d attempt=%d key=%s",
-			id, status, retry, runAfter, attempt, key))
+		out = append(out, fmt.Sprintf("%s status=%d retry=%d run_after=%d attempt=%d key=%s rescues=%d reason=%q",
+			id, status, retry, runAfter, attempt, key, rescues, reason))
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("rows: %v", err)
@@ -94,8 +95,8 @@ func dumpDB(t *testing.T, path string) []string {
 // dbLine renders an in-memory job the way dumpDB renders its row, so the two
 // can be compared line by line.
 func dbLine(j *pb.Job) string {
-	return fmt.Sprintf("%s status=%d retry=%d run_after=%d attempt=%d key=%s",
-		j.Id, int32(j.Status), j.RetryCount, j.RunAfter, j.Attempt, j.IdempotencyKey)
+	return fmt.Sprintf("%s status=%d retry=%d run_after=%d attempt=%d key=%s rescues=%d reason=%q",
+		j.Id, int32(j.Status), j.RetryCount, j.RunAfter, j.Attempt, j.IdempotencyKey, j.RescueCount, j.FailureReason)
 }
 
 func dumpQueue(t *testing.T, f *FSM) []string {
@@ -103,8 +104,8 @@ func dumpQueue(t *testing.T, f *FSM) []string {
 	jobs, order := f.q.Export()
 	out := make([]string, 0, len(jobs)+1)
 	for _, j := range jobs {
-		out = append(out, fmt.Sprintf("%s status=%v retry=%d run_after=%d attempt=%d key=%s payload=%s",
-			j.Id, j.Status, j.RetryCount, j.RunAfter, j.Attempt, j.IdempotencyKey, j.Payload))
+		out = append(out, fmt.Sprintf("%s status=%v retry=%d run_after=%d attempt=%d key=%s rescues=%d reason=%q payload=%s",
+			j.Id, j.Status, j.RetryCount, j.RunAfter, j.Attempt, j.IdempotencyKey, j.RescueCount, j.FailureReason, j.Payload))
 	}
 	out = append(out, "order="+strings.Join(order, ","))
 	return out
@@ -397,12 +398,12 @@ func TestRequeueStaleSkipsJobsThatAlreadyMoved(t *testing.T) {
 			Ids: []string{"job-a", "job-b", "job-missing"}}),
 	})
 
-	requeued, ok := results[len(results)-1].([]string)
+	res, ok := results[len(results)-1].(*RequeueResult)
 	if !ok {
-		t.Fatalf("requeue returned %T, want []string", results[len(results)-1])
+		t.Fatalf("requeue returned %T, want *RequeueResult", results[len(results)-1])
 	}
-	if len(requeued) != 1 || requeued[0] != "job-a" {
-		t.Fatalf("requeued = %v, want only [job-a]", requeued)
+	if len(res.Requeued) != 1 || res.Requeued[0] != "job-a" || len(res.Failed) != 0 {
+		t.Fatalf("requeue result = %+v, want only job-a requeued", res)
 	}
 
 	b, _ := f.q.Get("job-b")

@@ -94,8 +94,19 @@ type Job struct {
 	// sent none. Kept on the job so snapshots and the database carry it and a
 	// node that catches up still recognises a retried submit.
 	IdempotencyKey string `protobuf:"bytes,7,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// rescue_count counts heartbeat rescues: times the watchdog reclaimed the
+	// job because the worker running it went silent. It is a separate budget
+	// from retry_count (which counts reported failures), so worker crashes
+	// unrelated to the job don't burn its failure budget, and vice versa. The
+	// rescue that reaches the cap marks the job PERMANENTLY_FAILED instead of
+	// requeueing it, so a job that kills every worker that runs it stops.
+	RescueCount int32 `protobuf:"varint,8,opt,name=rescue_count,json=rescueCount,proto3" json:"rescue_count,omitempty"`
+	// failure_reason says why the job last failed: the worker's reason for a
+	// reported failure, or why the watchdog gave up on it. Empty if it never
+	// failed.
+	FailureReason string `protobuf:"bytes,9,opt,name=failure_reason,json=failureReason,proto3" json:"failure_reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Job) Reset() {
@@ -173,6 +184,20 @@ func (x *Job) GetAttempt() int32 {
 func (x *Job) GetIdempotencyKey() string {
 	if x != nil {
 		return x.IdempotencyKey
+	}
+	return ""
+}
+
+func (x *Job) GetRescueCount() int32 {
+	if x != nil {
+		return x.RescueCount
+	}
+	return 0
+}
+
+func (x *Job) GetFailureReason() string {
+	if x != nil {
+		return x.FailureReason
 	}
 	return ""
 }
@@ -717,7 +742,7 @@ var File_proto_queue_proto protoreflect.FileDescriptor
 
 const file_proto_queue_proto_rawDesc = "" +
 	"\n" +
-	"\x11proto/queue.proto\x12\x05queue\"\xda\x01\n" +
+	"\x11proto/queue.proto\x12\x05queue\"\xa4\x02\n" +
 	"\x03Job\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12(\n" +
@@ -726,7 +751,9 @@ const file_proto_queue_proto_rawDesc = "" +
 	"retryCount\x12\x1b\n" +
 	"\trun_after\x18\x05 \x01(\x03R\brunAfter\x12\x18\n" +
 	"\aattempt\x18\x06 \x01(\x05R\aattempt\x12'\n" +
-	"\x0fidempotency_key\x18\a \x01(\tR\x0eidempotencyKey\"r\n" +
+	"\x0fidempotency_key\x18\a \x01(\tR\x0eidempotencyKey\x12!\n" +
+	"\frescue_count\x18\b \x01(\x05R\vrescueCount\x12%\n" +
+	"\x0efailure_reason\x18\t \x01(\tR\rfailureReason\"r\n" +
 	"\x10SubmitJobRequest\x12\x18\n" +
 	"\apayload\x18\x01 \x01(\fR\apayload\x12\x1b\n" +
 	"\trun_after\x18\x02 \x01(\x03R\brunAfter\x12'\n" +

@@ -145,10 +145,16 @@ func (h *harness) reportWorkerPause() {
 			wp.resumedAt.Seconds(), h.workerLabel(wp.stale), (wp.resumedAt - wp.pausedAt).Seconds(), wp.secondDoneAtResume)
 	}
 
+	h.printJobLogLines(wp.job)
+}
+
+// printJobLogLines prints every worker and coordinator log line that mentions
+// job, grouped by log.
+func (h *harness) printJobLogLines(job string) {
 	fmt.Println()
 	fmt.Println("  Log lines mentioning the job:")
 	for _, w := range h.cl.workers {
-		lines := linesWith(w.log, wp.job)
+		lines := linesWith(w.log, job)
 		if len(lines) == 0 {
 			continue
 		}
@@ -158,7 +164,7 @@ func (h *harness) reportWorkerPause() {
 		}
 	}
 	for _, c := range h.cl.coords {
-		lines := linesWith(c.log, wp.job)
+		lines := linesWith(c.log, job)
 		if len(lines) == 0 {
 			continue
 		}

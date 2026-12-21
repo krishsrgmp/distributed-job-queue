@@ -55,8 +55,8 @@ func TestPhase1TimelineIsFencedIdenticallyOnEveryReplica(t *testing.T) {
 
 	// The stale failure must not have burned a retry or moved the backoff.
 	want := []string{
-		fmt.Sprintf("job status=2 retry=0 run_after=%d attempt=2 key=", base+17),
-		"other status=2 retry=0 run_after=0 attempt=1 key=",
+		fmt.Sprintf(`job status=2 retry=0 run_after=%d attempt=2 key= rescues=1 reason=""`, base+17),
+		`other status=2 retry=0 run_after=0 attempt=1 key= rescues=0 reason=""`,
 	}
 	if diff := diffLines(want, dumpDB(t, db1)); diff != "" {
 		t.Fatalf("replica 1 database:\n%s", diff)
@@ -87,7 +87,7 @@ func TestRestoredFSMStillFencesStaleAttempts(t *testing.T) {
 	}
 
 	rows := dumpDB(t, targetDB)
-	if len(rows) != 2 || rows[0] != fmt.Sprintf("job status=1 retry=0 run_after=%d attempt=2 key=", base+17) {
+	if len(rows) != 2 || rows[0] != fmt.Sprintf(`job status=1 retry=0 run_after=%d attempt=2 key= rescues=1 reason=""`, base+17) {
 		t.Fatalf("restored database = %v, want job RUNNING on attempt 2", rows)
 	}
 

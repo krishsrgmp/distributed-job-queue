@@ -94,6 +94,7 @@ func (h *harness) check() []result {
 	st := h.gather()
 	h.reportWorkerPause()
 	h.reportLeaderPause()
+	h.reportPoison(st)
 	h.printJobTable(st)
 	return []result{
 		h.checkTerminal(st),
@@ -159,15 +160,15 @@ func (h *harness) printJobTable(st *state) {
 
 	fmt.Println()
 	fmt.Printf("Jobs (status from %s):\n", st.refNode)
-	fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-24s  %-24s  %s\n",
-		"job", "status", "retry", "attempt", "completion acked to", "effect applied by", "executions")
+	fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-7s  %-24s  %-24s  %s\n",
+		"job", "status", "retry", "rescues", "attempt", "completion acked to", "effect applied by", "executions")
 	for _, id := range h.submitted {
 		r, ok := status[id]
-		s, retry, attempt := "MISSING", "-", "-"
+		s, retry, rescues, attempt := "MISSING", "-", "-", "-"
 		if ok {
-			s, retry, attempt = r.Status.String(), fmt.Sprint(r.RetryCount), fmt.Sprint(r.Attempt)
+			s, retry, rescues, attempt = r.Status.String(), fmt.Sprint(r.RetryCount), fmt.Sprint(r.Rescues), fmt.Sprint(r.Attempt)
 		}
-		fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-24s  %-24s  %s\n", short(id), s, retry, attempt,
+		fmt.Printf("  %-8s  %-18s  %-5s  %-7s  %-7s  %-24s  %-24s  %s\n", short(id), s, retry, rescues, attempt,
 			orNone(acksBy[id]), orNone(appliedBy[id]), orNone(execsBy[id]))
 	}
 }
@@ -228,6 +229,12 @@ func (h *harness) checkTerminal(st *state) result {
 		for _, b := range bad {
 			r.pass = false
 			r.addf("  %s: %s", p.node, b)
+		}
+	}
+	// Not a failure: why each job that failed permanently did so.
+	for _, row := range st.ref {
+		if row.Status == pb.JobStatus_PERMANENTLY_FAILED {
+			r.addf("job %s is PERMANENTLY_FAILED (retries=%d rescues=%d): %s", short(row.ID), row.RetryCount, row.Rescues, row.Reason)
 		}
 	}
 	return r
