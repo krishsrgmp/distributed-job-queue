@@ -70,6 +70,12 @@ func readLines(path string) []string {
 	return strings.Split(string(b), "\n")
 }
 
+// linesFrom returns a log's lines after the first n.
+func linesFrom(path string, n int) []string {
+	lines := readLines(path)
+	return lines[min(n, len(lines)):]
+}
+
 // workerID returns the 8-hex-digit id a worker prints as its log prefix.
 func workerID(p *proc) string {
 	for _, l := range readLines(p.log) {

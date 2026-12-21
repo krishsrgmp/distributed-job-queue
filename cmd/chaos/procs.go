@@ -12,9 +12,10 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
-// proc is one process start-system.sh recorded in .pids.
+// proc is one process recorded in .pids, by start-system.sh or by launch.
 type proc struct {
 	role  string // "coordinator-node1" or "worker-2"
 	pid   int
@@ -22,14 +23,73 @@ type proc struct {
 	bin   string // absolute path of the binary it must be running
 	node  string // coordinators only: node1..node3
 	index int    // workers only: N in logs/worker-N.log
+
+	// logStart is how many lines the log held when this process started. Only
+	// later lines are its own: a restarted coordinator appends to the old log.
+	logStart int
+	// killedAt is when the harness killed it, or zero.
+	killedAt time.Time
+	// exited and exitState are set only for processes the harness started
+	// itself. exited is closed once the process has exited and been reaped;
+	// exitState may be read after that.
+	exited    <-chan struct{}
+	exitState string
+}
+
+func newCoordinatorProc(root, node string) *proc {
+	return &proc{
+		role: "coordinator-" + node,
+		log:  filepath.Join(root, "logs", "coordinator-"+node+".log"),
+		bin:  filepath.Join(root, "bin", "coordinator"),
+		node: node,
+	}
+}
+
+func newWorkerProc(root string, index int) *proc {
+	return &proc{
+		role:  fmt.Sprintf("worker-%d", index),
+		log:   filepath.Join(root, "logs", fmt.Sprintf("worker-%d.log", index)),
+		bin:   filepath.Join(root, "bin", "worker"),
+		index: index,
+	}
+}
+
+// hasExited reports whether a process the harness started has exited. For the
+// originals, which are not its children, it is always false.
+func (p *proc) hasExited() bool {
+	select {
+	case <-p.exited: // a nil channel never receives
+		return true
+	default:
+		return false
+	}
+}
+
+// condition describes what became of p, for error messages.
+func (p *proc) condition() string {
+	switch {
+	case !p.killedAt.IsZero():
+		return "killed by the harness"
+	case p.hasExited():
+		return "exited: " + p.exitState
+	case alive(p):
+		return "running"
+	default:
+		return "gone"
+	}
 }
 
 func (p *proc) String() string { return fmt.Sprintf("%s pid=%d", p.role, p.pid) }
 
-// cluster is the set of processes from one start-system.sh run.
+// cluster is the set of processes from one run: what start-system.sh started,
+// plus what the harness added.
 type cluster struct {
-	coords  []*proc // in .pids order
-	workers []*proc // in .pids order, which is worker-1..worker-N
+	coords  []*proc // one per node; a restarted node's new process replaces its old one
+	workers []*proc // in .pids order, which is worker-1..worker-N; dead workers stay
+}
+
+func (cl *cluster) all() []*proc {
+	return append(append([]*proc{}, cl.coords...), cl.workers...)
 }
 
 // loadPids parses .pids. Coordinator lines carry their node id in the role
@@ -60,23 +120,13 @@ func loadPids(root string) (*cluster, error) {
 		role := fields[0]
 		switch {
 		case strings.HasPrefix(role, "coordinator-"):
-			node := strings.TrimPrefix(role, "coordinator-")
-			cl.coords = append(cl.coords, &proc{
-				role: role,
-				pid:  pid,
-				log:  filepath.Join(root, "logs", "coordinator-"+node+".log"),
-				bin:  filepath.Join(root, "bin", "coordinator"),
-				node: node,
-			})
+			p := newCoordinatorProc(root, strings.TrimPrefix(role, "coordinator-"))
+			p.pid = pid
+			cl.coords = append(cl.coords, p)
 		case role == "worker":
-			idx := len(cl.workers) + 1
-			cl.workers = append(cl.workers, &proc{
-				role:  fmt.Sprintf("worker-%d", idx),
-				pid:   pid,
-				log:   filepath.Join(root, "logs", fmt.Sprintf("worker-%d.log", idx)),
-				bin:   filepath.Join(root, "bin", "worker"),
-				index: idx,
-			})
+			p := newWorkerProc(root, len(cl.workers)+1)
+			p.pid = pid
+			cl.workers = append(cl.workers, p)
 		default:
 			return nil, fmt.Errorf(".pids line %d: unknown role %q", line, role)
 		}
@@ -87,9 +137,10 @@ func loadPids(root string) (*cluster, error) {
 	return cl, nil
 }
 
-// commandOf returns the command line of pid, or "" if it is gone.
+// commandOf returns the command line of pid, or "" if it is gone. -ww keeps ps
+// from cutting it to the width of a terminal.
 func commandOf(pid int) string {
-	out, err := exec.Command("ps", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
+	out, err := exec.Command("ps", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		return ""
 	}
@@ -105,8 +156,12 @@ func isOurs(p *proc) (bool, string) {
 	return cmd != "" && strings.Contains(cmd, p.bin), cmd
 }
 
-// alive reports whether p is still one of our running processes.
+// alive reports whether p is still one of our running processes. One the
+// harness killed, or saw exit, stays dead even if its PID is reused.
 func alive(p *proc) bool {
+	if !p.killedAt.IsZero() || p.hasExited() {
+		return false
+	}
 	ok, _ := isOurs(p)
 	return ok
 }
@@ -126,9 +181,20 @@ func newSignaler(logf func(string, ...any)) *signaler {
 
 // send checks p is still ours, then signals exactly its PID.
 func (s *signaler) send(p *proc, sig syscall.Signal) error {
+	_, err := s.sendAt(p, sig)
+	return err
+}
+
+// sendAt is send, and also returns the instant just before the kill syscall.
+// The check that p is ours runs ps first, which takes long enough to distort a
+// measurement started before the call. A process already dead is refused.
+func (s *signaler) sendAt(p *proc, sig syscall.Signal) (time.Time, error) {
+	if !p.killedAt.IsZero() || p.hasExited() {
+		return time.Time{}, fmt.Errorf("refusing to send %s to %s: already dead (%s)", sigName(sig), p, p.condition())
+	}
 	ok, cmd := isOurs(p)
 	if !ok {
-		return fmt.Errorf("refusing to send %s to %s: not one of ours (cmd: %q)", sigName(sig), p, cmd)
+		return time.Time{}, fmt.Errorf("refusing to send %s to %s: not one of ours (cmd: %q)", sigName(sig), p, cmd)
 	}
 
 	s.mu.Lock()
@@ -137,14 +203,16 @@ func (s *signaler) send(p *proc, sig syscall.Signal) error {
 		// Record before sending: if the send half-succeeds we still resume it.
 		s.stopped[p.pid] = p
 	}
+	at := time.Now()
 	if err := syscall.Kill(p.pid, sig); err != nil {
-		return fmt.Errorf("send %s to %s: %w", sigName(sig), p, err)
+		return time.Time{}, fmt.Errorf("send %s to %s: %w", sigName(sig), p, err)
 	}
-	if sig == syscall.SIGCONT {
+	if sig == syscall.SIGCONT || sig == syscall.SIGKILL {
+		// Nothing left to resume. SIGKILL ends even a stopped process.
 		delete(s.stopped, p.pid)
 	}
 	s.logf("sent %s to %s", sigName(sig), p)
-	return nil
+	return at, nil
 }
 
 // isStopped reports whether the harness currently holds p stopped.

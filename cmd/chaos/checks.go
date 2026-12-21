@@ -18,6 +18,7 @@ type result struct {
 	name     string
 	pass     bool
 	evidence []string
+	extra    bool // not one of the numbered checks
 }
 
 func (r *result) addf(format string, args ...any) {
@@ -89,7 +90,7 @@ func (h *harness) gather() *state {
 }
 
 // check gathers the settled state, prints a per-job table, and runs the four
-// invariant checks.
+// invariant checks, then the check that nothing died on its own.
 func (h *harness) check() []result {
 	st := h.gather()
 	h.reportWorkerPause()
@@ -101,7 +102,19 @@ func (h *harness) check() []result {
 		h.checkAcks(st),
 		h.checkEffects(st),
 		h.checkConsistent(st),
+		h.checkExits(),
 	}
+}
+
+// checkExits: no process died unless the harness killed it. A crash is a bug
+// even when the cluster recovers from it well enough to pass the other checks.
+func (h *harness) checkExits() result {
+	r := result{name: "no process died unless the harness killed it", pass: true, extra: true}
+	for _, l := range h.unexpectedExits() {
+		r.pass = false
+		r.addf("%s", l)
+	}
+	return r
 }
 
 // workerLabel names a worker by log file and id, e.g. "worker-2[ba608b5e]".
@@ -427,13 +440,18 @@ func timesApplied(n int) string {
 	}
 }
 
-// checkConsistent: every live node's jobs table holds the same rows, compared
-// sorted by job id.
+// checkConsistent: all three nodes are live, and their jobs tables hold the
+// same rows, compared sorted by job id. A scenario restarts whatever it kills,
+// so a node missing at the end is a failure, not a smaller comparison.
 func (h *harness) checkConsistent(st *state) result {
-	r := result{name: "live nodes' databases hold identical rows", pass: true}
-	if len(st.live) < 2 {
+	r := result{name: "all three nodes are live and their databases hold identical rows", pass: true}
+	if len(st.live) != len(nodeIDs) {
 		r.pass = false
-		r.addf("only %d live node(s); nothing to compare", len(st.live))
+		var names []string
+		for _, p := range st.live {
+			names = append(names, p.node)
+		}
+		r.addf("%d of %d nodes live: %s", len(st.live), len(nodeIDs), strings.Join(names, ", "))
 	}
 	for _, p := range st.live {
 		if err, bad := st.snapErrs[p.node]; bad {
@@ -502,12 +520,18 @@ func (h *harness) report(results []result) int {
 	fmt.Println()
 	fmt.Printf("Checks (scenario=%s):\n", h.opt.scenario)
 	pass := true
-	for i, r := range results {
+	n := 0
+	for _, r := range results {
 		verdict := "PASS"
 		if !r.pass {
 			verdict, pass = "FAIL", false
 		}
-		fmt.Printf("  %s  %d. %s\n", verdict, i+1, r.name)
+		label := "-"
+		if !r.extra {
+			n++
+			label = fmt.Sprintf("%d.", n)
+		}
+		fmt.Printf("  %s  %s %s\n", verdict, label, r.name)
 		for _, e := range r.evidence {
 			fmt.Printf("          %s\n", e)
 		}

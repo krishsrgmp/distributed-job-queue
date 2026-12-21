@@ -78,8 +78,21 @@ Rules for the whole phase:
 - **`proveCaughtUp(nodes…)`**: submits a job with a new key, adds its id to `h.submitted`, and
   waits up to 30 s for the row in each named node's database. Entries apply in log order, so that
   row proves every earlier entry was applied too. The marker is a real job and must also finish.
-- **Unexpected exits:** a process that died without the harness killing it fails the run, and
-  check 4 requires all three coordinators live at the end. Today two live nodes pass.
+- **Unexpected exits:** a process that died without the harness killing it fails the run, as an
+  unnumbered line after the checks. Check 4 requires all three coordinators live at the end; before
+  this stage, two live nodes passed.
+- **Cleanup:** the harness reads `.pids` before `stop-system.sh` deletes it, then confirms every PID
+  in it is gone.
+
+**Tests** (`cmd/chaos/spawn_test.go`): the helpers run against real child processes (the test binary
+re-executed): no zombie, `.pids` appended, log appended, a dead worker's reused PID never signalled,
+an orphan the harness did not start, a child that cannot be recorded, an unexpected exit.
+`currentLeader` with a killed leader and an appended log; argument drift; the marker row; check 4
+with two live nodes.
+**Live:** `none` and `leader-pause`, plus a one-off smoke run. Neither scenario calls the new
+helpers, so without it they would first meet the real binaries in Stage 1. It killed two workers, two
+leaders and a restarted follower, and replaced or restarted each. It is not kept in the repository:
+Stages 1-3 cover the same ground.
 
 ### 0c. Check 5, defaults and the job table
 
@@ -135,9 +148,7 @@ between the dispatch committing and its "received" line would look unexplained.
 **Tests:** each cause; a lost poll with two elections before the requeue, timed from the second; a
 killed worker whose log ends at "completed successfully" (still held the attempt); one whose log
 ends at "already resolved" (did not); an unexplained rescue; one kill claimed by two rescues; bad
-arithmetic; a capped job explained and unexplained; `currentLeader` with a killed leader and an
-appended log; table filtering; defaults against explicit flags. The spawn helpers run against real child
-processes (the test binary re-executed): no zombie, `.pids` appended, log appended.
+arithmetic; a capped job explained and unexplained; table filtering; defaults against explicit flags.
 **Live:** `none`, `worker-pause`, `leader-pause` and `poison`, once each, pass all five checks.
 
 ---
@@ -280,7 +291,7 @@ before it starts.
 | Stage | Main files | Live run |
 |---|---|---|
 | 0a | `internal/queue`, `internal/client`, `coordinator/main.go`, tests, `FENCING_PLAN.md` | `none` |
-| 0b | `cmd/chaos/spawn.go`, `procs.go`, `leader_pause.go`, `main.go` | `none`, `leader-pause` |
+| 0b | `cmd/chaos/spawn.go`, `procs.go`, `leader_pause.go`, `main.go`, `checks.go` | `none`, `leader-pause`, one-off smoke run |
 | 0c | `cmd/chaos/rescues.go`, `checks.go`, `main.go` | all four existing scenarios |
 | 1 | `cmd/chaos/worker_kill.go` | `worker-kill`; first a short one with `--jobs 60` |
 | 2 | `cmd/chaos/leader_kills.go` | `leader-kills` |
@@ -291,7 +302,7 @@ before it starts.
 | 7 | `docs/CHAOS_RESULTS.md`, `FINDINGS.md`, `README.md` | the recorded runs |
 
 After every run, `stop-system.sh` must leave nothing behind: each PID that was in `.pids` is
-confirmed gone, including replacements and restarted nodes.
+confirmed gone, including replacements and restarted nodes. The harness checks this itself from 0b on.
 
 ## 6. Out of scope
 

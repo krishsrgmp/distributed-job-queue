@@ -7,7 +7,9 @@
 //  3. each completed job has exactly one applied effect in the shared store
 //     (the work itself may have run more than once: executions and applied
 //     effects are reported separately);
-//  4. every live node's database holds identical rows.
+//  4. all three nodes are live and their databases hold identical rows.
+//
+// It also fails the run if any process died without the harness killing it.
 //
 // It is the yardstick for the fencing work, so it reports evidence for every
 // verdict, not just pass/fail.
@@ -15,6 +17,7 @@
 // Process discipline: the harness signals and kills only exact PIDs from
 // .pids, checks each PID is still one of our binaries before signaling it, and
 // resumes anything it stopped on every exit path, including Ctrl-C and errors.
+// A process it starts itself goes into .pids too, so stop-system.sh stops it.
 // There is deliberately no log.Fatal or os.Exit below main: every exit goes
 // through run's single return so the deferred cleanup always runs.
 //
@@ -57,8 +60,12 @@ const (
 	exitError = 2 // the harness itself could not complete the run
 )
 
-// coordinatorAddrs matches start-system.sh's fixed topology.
-var coordinatorAddrs = []string{"127.0.0.1:50051", "127.0.0.1:50052", "127.0.0.1:50053"}
+// start-system.sh's fixed topology, in node order.
+var (
+	nodeIDs          = []string{"node1", "node2", "node3"}
+	coordinatorAddrs = []string{"127.0.0.1:50051", "127.0.0.1:50052", "127.0.0.1:50053"}
+	raftAddrs        = []string{"127.0.0.1:51051", "127.0.0.1:51052", "127.0.0.1:51053"}
+)
 
 var scenarios = map[string]bool{"none": true, "worker-pause": true, "leader-pause": true, "poison": true}
 
@@ -191,6 +198,9 @@ func run() (code int) {
 		} else {
 			h.logf("ERROR: %v", err)
 		}
+		for _, l := range h.unexpectedExits() {
+			h.logf("  %s", l)
+		}
 		return exitError
 	}
 
@@ -250,11 +260,10 @@ func (h *harness) startCluster(ctx context.Context) error {
 	}
 	h.logf("wiped data/ and logs/")
 
-	workerFlags := fmt.Sprintf("--failure-rate %v --work-min %s --work-max %s",
-		h.opt.failureRate, h.opt.workMin, h.opt.workMax)
+	flags := strings.Join(workerFlags(h.opt), " ")
 	cmd := exec.Command(script, strconv.Itoa(h.opt.workers))
 	cmd.Dir = h.root
-	cmd.Env = append(os.Environ(), "WORKER_FLAGS="+workerFlags)
+	cmd.Env = append(os.Environ(), "WORKER_FLAGS="+flags)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	// Own process group: a Ctrl-C at the terminal reaches only the harness,
@@ -262,7 +271,7 @@ func (h *harness) startCluster(ctx context.Context) error {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	h.started = true
-	h.logf("running start-system.sh %d with WORKER_FLAGS=%q", h.opt.workers, workerFlags)
+	h.logf("running start-system.sh %d with WORKER_FLAGS=%q", h.opt.workers, flags)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("start-system.sh: %w", err)
 	}
@@ -272,13 +281,20 @@ func (h *harness) startCluster(ctx context.Context) error {
 		return fmt.Errorf("read .pids: %w", err)
 	}
 	h.cl = cl
-	if len(cl.coords) != 3 || len(cl.workers) != h.opt.workers {
-		return fmt.Errorf(".pids lists %d coordinators and %d workers, want 3 and %d",
-			len(cl.coords), len(cl.workers), h.opt.workers)
+	if len(cl.coords) != len(nodeIDs) || len(cl.workers) != h.opt.workers {
+		return fmt.Errorf(".pids lists %d coordinators and %d workers, want %d and %d",
+			len(cl.coords), len(cl.workers), len(nodeIDs), h.opt.workers)
 	}
-	for _, p := range append(append([]*proc{}, cl.coords...), cl.workers...) {
+	for _, p := range cl.all() {
 		if ok, cmdline := isOurs(p); !ok {
 			return fmt.Errorf("%s is not running our binary (cmd: %q)", p, cmdline)
+		}
+		args := workerArgs(h.opt)
+		if p.node != "" {
+			args = coordinatorArgs(h.root, p.node)
+		}
+		if err := checkArgs(p, args); err != nil {
+			return err
 		}
 	}
 
@@ -472,8 +488,30 @@ func (h *harness) liveWorkers() []*proc {
 	return out
 }
 
+// unexpectedExits describes every process that is gone although the harness
+// never killed it.
+func (h *harness) unexpectedExits() []string {
+	if h.cl == nil {
+		return nil
+	}
+	var out []string
+	for _, p := range h.cl.all() {
+		if !p.killedAt.IsZero() || alive(p) {
+			continue
+		}
+		last := "(log is empty)"
+		if lines := readLines(p.log); len(lines) > 0 {
+			last = lines[len(lines)-1]
+		}
+		out = append(out, fmt.Sprintf("%s died without the harness killing it (%s); last line of %s: %s",
+			p, p.condition(), h.rel(p.log), last))
+	}
+	return out
+}
+
 // cleanup resumes anything the harness stopped, then stops the cluster it
-// started (unless --keep). It never touches a cluster it did not start.
+// started (unless --keep) and confirms that every PID in .pids is gone. It
+// never touches a cluster it did not start.
 func (h *harness) cleanup() error {
 	var errs []error
 	if err := h.sig.resumeAll(); err != nil {
@@ -490,6 +528,12 @@ func (h *harness) cleanup() error {
 		// start-system.sh failed before recording anything.
 		return errors.Join(errs...)
 	}
+	// Read .pids before stop-system.sh deletes it. It lists every process of
+	// the run, including replacements and restarted nodes.
+	recorded, err := loadPids(h.root)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("read .pids: %w", err))
+	}
 	h.logf("stopping the cluster with stop-system.sh")
 	cmd := exec.Command(filepath.Join(h.root, "stop-system.sh"))
 	cmd.Dir = h.root
@@ -497,6 +541,20 @@ func (h *harness) cleanup() error {
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		errs = append(errs, fmt.Errorf("stop-system.sh: %w", err))
+	}
+	if recorded != nil {
+		var left []string
+		for _, p := range recorded.all() {
+			// A PID that still exists but is not ours was recycled.
+			if !waitGone(p, goneTimeout) && alive(p) {
+				left = append(left, p.String())
+			}
+		}
+		if len(left) > 0 {
+			errs = append(errs, fmt.Errorf("still running after stop-system.sh: %s", strings.Join(left, ", ")))
+		} else {
+			h.logf("confirmed gone: all %d processes recorded in .pids", len(recorded.all()))
+		}
 	}
 	return errors.Join(errs...)
 }

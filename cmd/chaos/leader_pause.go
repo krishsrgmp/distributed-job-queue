@@ -32,13 +32,25 @@ type leaderPause struct {
 	workerLine map[*proc]int // number of lines in each worker log at SIGSTOP
 }
 
+// currentLeader's two ways of not finding exactly one leader. With none, an
+// election is under way and waiting may help. With two, a deposed leader has
+// not logged stepping down yet.
+var (
+	errNoLeader   = errors.New("no running coordinator's log says it leads")
+	errTwoLeaders = errors.New("more than one running coordinator's log says it leads")
+)
+
 // currentLeader returns the one coordinator whose latest leadership line is
-// "became leader". It is an error if there is not exactly one.
+// "became leader", or errNoLeader or errTwoLeaders.
+//
+// It considers only running, unstopped coordinators, and only what each has
+// logged since it started. A SIGKILLed leader never logs losing leadership, so
+// by its log alone it would lead forever, even after a restart.
 func (h *harness) currentLeader() (*proc, error) {
 	var leaders []*proc
-	for _, c := range h.cl.coords {
+	for _, c := range h.liveCoords() {
 		became, lost := 0, 0
-		for i, l := range readLines(c.log) {
+		for i, l := range linesFrom(c.log, c.logStart) {
 			switch {
 			case strings.Contains(l, becameLeader):
 				became = i + 1
@@ -50,14 +62,18 @@ func (h *harness) currentLeader() (*proc, error) {
 			leaders = append(leaders, c)
 		}
 	}
-	if len(leaders) != 1 {
+	switch len(leaders) {
+	case 0:
+		return nil, errNoLeader
+	case 1:
+		return leaders[0], nil
+	default:
 		var names []string
 		for _, l := range leaders {
 			names = append(names, l.node)
 		}
-		return nil, fmt.Errorf("want exactly one leader from the logs, found %d %v", len(leaders), names)
+		return nil, fmt.Errorf("%w: %s", errTwoLeaders, strings.Join(names, ", "))
 	}
-	return leaders[0], nil
 }
 
 func countLines(path, sub string) int {
