@@ -455,9 +455,11 @@ func (q *Queue) RequeueStaleAt(id string, now int64) error {
 	job.RescueCount++
 	if job.RescueCount >= MaxRescues {
 		// Built only from replicated values, so every replica stores the same
-		// reason byte for byte.
+		// reason byte for byte. It counts rescues, not workers: one worker can
+		// lose the same job more than once. The text is replicated state, so
+		// changing it is a full-cluster upgrade.
 		job.Status = pb.JobStatus_PERMANENTLY_FAILED
-		job.FailureReason = fmt.Sprintf("abandoned: %d workers stopped heartbeating (last attempt %d)",
+		job.FailureReason = fmt.Sprintf("abandoned: rescued %d times with no heartbeat (last attempt %d)",
 			job.RescueCount, job.Attempt)
 		return nil
 	}

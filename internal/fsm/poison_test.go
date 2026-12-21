@@ -61,7 +61,7 @@ func TestPoisonPillEndsPermanentlyFailedIdenticallyOnEveryReplica(t *testing.T) 
 
 	want := []string{
 		`other status=2 retry=0 run_after=0 attempt=1 key= rescues=0 reason=""`,
-		fmt.Sprintf(`poison status=4 retry=0 run_after=%d attempt=3 key= rescues=3 reason="abandoned: 3 workers stopped heartbeating (last attempt 3)"`, base+30),
+		fmt.Sprintf(`poison status=4 retry=0 run_after=%d attempt=3 key= rescues=3 reason="abandoned: rescued 3 times with no heartbeat (last attempt 3)"`, base+30),
 	}
 	if diff := diffLines(want, dumpDB(t, db1)); diff != "" {
 		t.Fatalf("replica 1 database:\n%s", diff)

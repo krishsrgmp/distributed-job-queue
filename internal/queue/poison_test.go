@@ -43,7 +43,7 @@ func TestRescueCapEndsAPoisonPill(t *testing.T) {
 		t.Fatalf("after rescue %d: status=%v rescues=%d, want PERMANENTLY_FAILED with %d rescues",
 			MaxRescues, cur.Status, cur.RescueCount, MaxRescues)
 	}
-	want := fmt.Sprintf("abandoned: %d workers stopped heartbeating (last attempt %d)", MaxRescues, MaxRescues)
+	want := fmt.Sprintf("abandoned: rescued %d times with no heartbeat (last attempt %d)", MaxRescues, MaxRescues)
 	if cur.FailureReason != want {
 		t.Fatalf("reason = %q, want %q", cur.FailureReason, want)
 	}

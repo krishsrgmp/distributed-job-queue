@@ -149,7 +149,7 @@ func TestRescueCountAndFailureReasonRoundTrip(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 	failed := &pb.Job{Id: "a", Status: pb.JobStatus_PERMANENTLY_FAILED, Attempt: 3, RescueCount: 3,
-		FailureReason: "abandoned: 3 workers stopped heartbeating (last attempt 3)"}
+		FailureReason: "abandoned: rescued 3 times with no heartbeat (last attempt 3)"}
 	if err := st.UpdateStatus(failed); err != nil {
 		t.Fatalf("UpdateStatus: %v", err)
 	}

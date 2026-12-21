@@ -113,20 +113,21 @@ func (c *Client) switchTo(addr string) {
 	c.current = addr
 }
 
-// rotate moves to the next configured address. Used when the current node is
-// unreachable, or when nobody knows who the leader is and guessing is the only
-// way forward.
-func (c *Client) rotate() {
+// rotate moves to the next configured address and returns it. Used when the
+// current node is unreachable, or when nobody knows who the leader is and
+// guessing is the only way forward.
+func (c *Client) rotate() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	for i, addr := range c.addrs {
 		if addr == c.current {
 			c.current = c.addrs[(i+1)%len(c.addrs)]
-			return
+			return c.current
 		}
 	}
 	c.current = c.addrs[0]
+	return c.current
 }
 
 // Call runs fn against the current leader, following redirects and retrying
@@ -177,13 +178,19 @@ func (c *Client) Call(ctx context.Context, op string, fn func(context.Context, p
 			// An election is in progress. This is "come back shortly", not a
 			// failure — wait, then try a different node in case one of them
 			// has already won.
-			sleep(ctx, backoff(attempt))
-			c.rotate()
+			//
+			// Logged after the wait, unlike the transient case: a concurrent
+			// call can move the client meanwhile, so the next address is not
+			// known until rotate has run.
+			wait := backoff(attempt)
+			sleep(ctx, wait)
+			logRetry(op, addr, c.rotate(), attempt, wait, "no leader known")
 
 		case isTransient(err):
 			// Node down, shutting down, or too slow. Try the next one.
-			c.rotate()
-			sleep(ctx, backoff(attempt))
+			wait := backoff(attempt)
+			logRetry(op, addr, c.rotate(), attempt, wait, fmt.Sprintf("transient error: %v", err))
+			sleep(ctx, wait)
 
 		default:
 			return err
@@ -191,6 +198,14 @@ func (c *Client) Call(ctx context.Context, op string, fn func(context.Context, p
 	}
 
 	return fmt.Errorf("client: %s gave up after %d attempts: %w", op, maxAttempts, lastErr)
+}
+
+// logRetry records a retry the caller never sees. Without it, a call that is
+// slow because of an election or a dead node leaves no trace in the log. next is
+// where the client now points; after the last attempt nothing is sent there.
+func logRetry(op, tried, next string, attempt int, wait time.Duration, cause string) {
+	log.Printf("client: %s attempt %d/%d at %s: %s; backoff %s, next %s",
+		op, attempt, maxAttempts, tried, cause, wait, next)
 }
 
 // NotLeaderDetail extracts the redirect from a gRPC error, if it carries one.

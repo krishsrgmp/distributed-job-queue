@@ -48,9 +48,11 @@ Rules for the whole phase:
   since it quotes recorded runs. The reason is replicated state, so this is a full-cluster upgrade.
 - `internal/client/leader.go`: one line for each silent retry path (redirect with no leader known;
   transient error), naming the operation, the address tried, the address next and the backoff.
-  Tested in `leader_test.go` by capturing the log.
+  Tested in `leader_test.go` by capturing the log. The transient line is printed before its
+  backoff, the no-leader line after it (up to 2 s later): that path picks the next address only
+  once the wait is over, and logging earlier would mean guessing it or changing the retry order.
 - `coordinator/main.go`: add `attempt=N` to the "dispatched job" line. Check 5 needs it to match a
-  dispatch that no worker logged.
+  dispatch that no worker logged. Tested in `coordinator/main_test.go` on a one-node cluster.
 
 ### 0b. Process control (`cmd/chaos/spawn.go`, `procs.go`, `leader_pause.go`)
 

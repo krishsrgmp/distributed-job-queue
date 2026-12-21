@@ -233,7 +233,7 @@ func (s *server) PollJob(_ context.Context, _ *pb.PollJobRequest) (*pb.PollJobRe
 		return nil, status.Errorf(codes.Internal, "poll returned unexpected result %T", resp)
 	}
 
-	log.Printf("coordinator: dispatched job id=%s payload=%q", job.Id, job.Payload)
+	log.Printf("coordinator: dispatched job id=%s payload=%q attempt=%d", job.Id, job.Payload, job.Attempt)
 	return &pb.PollJobResponse{Job: job}, nil
 }
 

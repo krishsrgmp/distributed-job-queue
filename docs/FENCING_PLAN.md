@@ -203,10 +203,11 @@ Options compared:
 - `Job.rescue_count = 8`, `Job.failure_reason = 9`, and `const MaxRescues = 3` in
   `internal/queue`, exported so the chaos harness can use the same value.
 - `RequeueStaleAt`: `RescueCount++`. If it reaches `MaxRescues`, the job becomes
-  PERMANENTLY_FAILED with `failure_reason = "abandoned: 3 workers stopped heartbeating
+  PERMANENTLY_FAILED with `failure_reason = "abandoned: rescued 3 times with no heartbeat
   (last attempt N)"` and is not requeued. Otherwise it is requeued as today. It is
   deterministic: replicated counter, compile-time constant, and a reason built only from
-  replicated values. (Changing `MaxRescues` is a full-cluster upgrade, like `maxRetries`.)
+  replicated values. (Changing `MaxRescues` or the reason's wording is a full-cluster upgrade, like
+  `maxRetries`.)
 - `FailAt` now stores the worker's reason in `failure_reason` (today it's discarded).
   The reason is truncated to 512 bytes at the handler.
 - `applyRequeueStale` returns `{Requeued, Failed []string}`. The coordinator logs

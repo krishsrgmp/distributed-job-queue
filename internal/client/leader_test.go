@@ -1,9 +1,12 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"log"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -325,6 +328,94 @@ func TestCallRespectsCallerDeadline(t *testing.T) {
 	// Without the deadline, maxAttempts of backoff would run for many seconds.
 	if elapsed > 3*time.Second {
 		t.Fatalf("Call ran for %v, ignoring the caller's %v deadline", elapsed, 600*time.Millisecond)
+	}
+}
+
+// captureLog runs fn and returns the lines it logged.
+func captureLog(t *testing.T, fn func()) []string {
+	t.Helper()
+	var buf bytes.Buffer
+	out, flags := log.Writer(), log.Flags()
+	log.SetOutput(&buf)
+	log.SetFlags(0)
+	defer func() {
+		log.SetOutput(out)
+		log.SetFlags(flags)
+	}()
+	fn()
+	text := strings.TrimSpace(buf.String())
+	if text == "" {
+		return nil
+	}
+	return strings.Split(text, "\n")
+}
+
+// Waiting out an election leaves one line per retry, naming the operation, the
+// address tried, the backoff and the address next.
+func TestCallLogsRetryWhenNoLeaderIsKnown(t *testing.T) {
+	nodes, addrs := startFakes(t, 3)
+	nodes[0].setRole(false, "", "")
+	nodes[1].setRole(false, "", "")
+	nodes[2].setRole(true, "node3", addrs[2])
+	c := newTestClient(t, addrs)
+
+	lines := captureLog(t, func() {
+		if _, err := pollOnce(c); err != nil {
+			t.Errorf("Call: %v", err)
+		}
+	})
+	want := []string{
+		fmt.Sprintf("client: PollJob attempt 1/12 at %s: no leader known; backoff 250ms, next %s", addrs[0], addrs[1]),
+		fmt.Sprintf("client: PollJob attempt 2/12 at %s: no leader known; backoff 500ms, next %s", addrs[1], addrs[2]),
+	}
+	if len(lines) != len(want) || lines[0] != want[0] || lines[1] != want[1] {
+		t.Fatalf("logged:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// Same for a node that is down, whose line also carries the error.
+func TestCallLogsRetryOnTransientError(t *testing.T) {
+	nodes, addrs := startFakes(t, 1)
+	nodes[0].setRole(true, "node1", addrs[0])
+	dead := mustFreeAddr(t)
+	c := newTestClient(t, []string{dead, addrs[0]})
+
+	lines := captureLog(t, func() {
+		if _, err := pollOnce(c); err != nil {
+			t.Errorf("Call: %v", err)
+		}
+	})
+	if len(lines) != 1 {
+		t.Fatalf("logged %d lines, want 1:\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+	prefix := fmt.Sprintf("client: PollJob attempt 1/12 at %s: transient error: ", dead)
+	suffix := fmt.Sprintf("; backoff 250ms, next %s", addrs[0])
+	if !strings.HasPrefix(lines[0], prefix) || !strings.HasSuffix(lines[0], suffix) ||
+		!strings.Contains(lines[0], "code = Unavailable") {
+		t.Fatalf("logged %q, want %q...%q with the Unavailable error between", lines[0], prefix, suffix)
+	}
+}
+
+// A real answer is not a retry, so it adds no line.
+func TestCallLogsNoRetryForARealAnswer(t *testing.T) {
+	nodes, addrs := startFakes(t, 1)
+	nodes[0].setRole(true, "node1", addrs[0])
+	c := newTestClient(t, addrs)
+
+	lines := captureLog(t, func() {
+		if _, err := pollOnce(c); err != nil {
+			t.Errorf("Call: %v", err)
+		}
+		err := c.Call(context.Background(), "FailJob", func(ctx context.Context, cl pb.JobQueueClient) error {
+			_, err := cl.FailJob(ctx, &pb.FailJobRequest{Id: "x"})
+			return err
+		})
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("FailJob = %v, want FailedPrecondition", err)
+		}
+	})
+	if len(lines) != 0 {
+		t.Fatalf("logged %d line(s), want none:\n%s", len(lines), strings.Join(lines, "\n"))
 	}
 }
 
