@@ -332,6 +332,17 @@ func (ev *evidence) rescuedAttempts(r row) []lease {
 	return out
 }
 
+// rescuedIn returns the rescued attempts of every terminal job in rows.
+func (ev *evidence) rescuedIn(rows []row) []lease {
+	var out []lease
+	for _, r := range rows {
+		if isTerminal(r.Status) {
+			out = append(out, ev.rescuedAttempts(r)...)
+		}
+	}
+	return out
+}
+
 // explain finds the causes that fit each rescued attempt.
 func (ev *evidence) explain(leases []lease) []*rescue {
 	var out, unreceived []*rescue
@@ -497,15 +508,9 @@ func (h *harness) checkRescues(st *state) result {
 
 	// Matched together, not job by job: two jobs may compete for one kill.
 	byJob := map[string][]*rescue{}
-	var leases []lease
-	for _, j := range st.ref {
-		if isTerminal(j.Status) {
-			leases = append(leases, ev.rescuedAttempts(j)...)
-		}
-	}
 	counts := map[cause]int{}
 	total := 0
-	for _, rs := range ev.explain(leases) {
+	for _, rs := range ev.explain(ev.rescuedIn(st.ref)) {
 		byJob[rs.job] = append(byJob[rs.job], rs)
 		total++
 		if len(rs.matches) == 1 {

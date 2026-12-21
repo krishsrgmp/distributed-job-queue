@@ -174,10 +174,20 @@ Each prints its timeline and adds its own pass/fail lines after checks 1-5.
 - Four worker slots. Wait a random 0.5-1.5 × `--kill-every` (default 10 s), kill the worker in a
   random slot, start a replacement there, and repeat until every job is terminal.
 - `--seed` is logged, and chosen from the clock if not given. It fixes the kill times and slots,
-  not the whole run: work durations, ids and elections still vary.
+  not the whole run: work durations, ids and elections still vary. Kill times count from the start
+  of the scenario, not from the last replacement, so a slow start does not shift the later ones.
+  A kill lands a little after its time, since the harness polls in between: at most 0.18 s in the
+  Stage 1 run of 500 jobs.
+- The kills also stop at the run's deadline. Check 1 then fails the run.
 - **Report:** kills (busy or idle worker), rescues by cause, jobs dispatched more than once, jobs
-  whose work finished more than once, capped jobs.
-- **Pass:** checks 1-5.
+  whose work finished more than once, capped jobs. Each kill also gets a line saying what the worker
+  held and what became of it. "Holding nothing" covers an idle worker and one killed mid-poll.
+- **Pass:** checks 1-5. A run that ends before its first kill is an error, not a pass: the checks
+  would hold on a run that tested nothing.
+
+**Tests** (`cmd/chaos/worker_kill_test.go`): the schedule (same seed, same kills; spacing; every slot
+hit); the flags, including an explicit seed of 0; the loop against real child processes, with each
+kill taking the worker then in the scheduled slot; no kills; the deadline; the report's counts.
 
 **Prediction, not a result.** A rough simulation lost a healthy job to the cap in about 48%, 8.5%
 and 1% of runs, with a kill every 5, 10 and 20 s on average. Three runs at 10 s cannot confirm or
@@ -308,7 +318,7 @@ before it starts.
 | 0a | `internal/queue`, `internal/client`, `coordinator/main.go`, tests, `FENCING_PLAN.md` | `none` |
 | 0b | `cmd/chaos/spawn.go`, `procs.go`, `leader_pause.go`, `main.go`, `checks.go` | `none`, `leader-pause`, one-off smoke run |
 | 0c | `cmd/chaos/rescues.go`, `checks.go`, `main.go`, `procs.go`, `leader_pause.go` | all four existing scenarios |
-| 1 | `cmd/chaos/worker_kill.go` | `worker-kill`; first a short one with `--jobs 60` |
+| 1 | `cmd/chaos/worker_kill.go`, `main.go`, `checks.go`, `rescues.go` | `worker-kill`; first a short one with `--jobs 60` |
 | 2 | `cmd/chaos/leader_kills.go` | `leader-kills` |
 | 3 | `cmd/chaos/follower_kill.go` | `follower-kill` |
 | 4 | `cmd/chaos/quorum_loss.go`, `probe.go` (direct submits) | `quorum-loss` |

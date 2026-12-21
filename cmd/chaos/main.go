@@ -28,6 +28,7 @@
 //	go run ./cmd/chaos --scenario worker-pause
 //	go run ./cmd/chaos --scenario leader-pause
 //	go run ./cmd/chaos --scenario poison
+//	go run ./cmd/chaos --scenario worker-kill
 //
 // Each run wipes data/ and logs/ before starting the cluster.
 package main
@@ -68,7 +69,7 @@ var (
 	raftAddrs        = []string{"127.0.0.1:51051", "127.0.0.1:51052", "127.0.0.1:51053"}
 )
 
-var scenarios = map[string]bool{"none": true, "worker-pause": true, "leader-pause": true, "poison": true}
+var scenarios = map[string]bool{"none": true, "worker-pause": true, "leader-pause": true, "poison": true, "worker-kill": true}
 
 // size is how big a scenario's run is, unless a flag says otherwise.
 type size struct {
@@ -125,13 +126,17 @@ type options struct {
 	idleTimeout time.Duration
 	catchUp     time.Duration
 	keep        bool
+
+	// worker-kill only.
+	killEvery time.Duration
+	seed      int64
 }
 
 func parseFlags(args []string) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("chaos", flag.ContinueOnError)
 	fs.StringVar(&o.root, "root", ".", "repository root (holds start-system.sh)")
-	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison")
+	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison | worker-kill")
 	// These five default to the scenario's own size, so they show no default here.
 	fs.IntVar(&o.jobs, "jobs", 0, "jobs to submit (default: the scenario's)")
 	fs.IntVar(&o.workers, "workers", 0, "workers to start (default: the scenario's)")
@@ -145,6 +150,8 @@ func parseFlags(args []string) (options, error) {
 		"after the jobs are terminal, how long to wait for every worker to go idle")
 	fs.DurationVar(&o.catchUp, "catch-up", 30*time.Second,
 		"how long to wait for every live node's database to match")
+	fs.DurationVar(&o.killEvery, "kill-every", 10*time.Second, "worker-kill: average time between kills")
+	fs.Int64Var(&o.seed, "seed", 0, "worker-kill: fixes when each kill falls and which slot it hits (default: from the clock)")
 	fs.BoolVar(&o.keep, "keep", false, "leave the cluster running afterwards (stopped processes are still resumed)")
 	if err := fs.Parse(args); err != nil {
 		return o, err
@@ -157,6 +164,12 @@ func parseFlags(args []string) (options, error) {
 	applySize(&o, scenarioSizes[o.scenario], given)
 	if o.jobs < 1 || o.workers < 2 {
 		return o, errors.New("need --jobs >= 1 and --workers >= 2")
+	}
+	if o.killEvery <= 0 {
+		return o, errors.New("need --kill-every > 0")
+	}
+	if !given["seed"] {
+		o.seed = time.Now().UnixMilli()
 	}
 	if o.scenario == "poison" {
 		// Every worker that runs the job stays stopped, so each rescue needs a
@@ -195,6 +208,7 @@ type harness struct {
 	wp *workerPause // set by the worker-pause scenario
 	lp *leaderPause // set by the leader-pause scenario
 	pr *poisonRun   // set by the poison scenario
+	wk *workerKill  // set by the worker-kill scenario
 }
 
 func (h *harness) logf(format string, args ...any) {
@@ -277,6 +291,10 @@ func (h *harness) execute(ctx context.Context) error {
 		}
 	case "poison":
 		if err := h.runPoison(ctx); err != nil {
+			return err
+		}
+	case "worker-kill":
+		if err := h.runWorkerKill(ctx); err != nil {
 			return err
 		}
 	}
@@ -442,14 +460,7 @@ func (h *harness) settle(ctx context.Context) error {
 	}
 
 	remaining := time.Until(h.submittedAt.Add(h.opt.deadline))
-	ok, err := waitFor(ctx, h.opt.poll, remaining, func() bool {
-		for _, p := range h.liveCoords() {
-			if rows, err := snapshot(dbPath(h.root, p.node)); err == nil && allTerminal(rows, h.submitted) {
-				return true
-			}
-		}
-		return false
-	})
+	ok, err := waitFor(ctx, h.opt.poll, remaining, h.jobsTerminal)
 	if err != nil {
 		return err
 	}
@@ -507,6 +518,17 @@ func (h *harness) settle(ctx context.Context) error {
 		h.logf("live nodes' databases still differ after %s", h.opt.catchUp)
 	}
 	return nil
+}
+
+// jobsTerminal reports whether some live node shows every submitted job
+// terminal.
+func (h *harness) jobsTerminal() bool {
+	for _, p := range h.liveCoords() {
+		if rows, err := snapshot(dbPath(h.root, p.node)); err == nil && allTerminal(rows, h.submitted) {
+			return true
+		}
+	}
+	return false
 }
 
 // liveCoords returns coordinators that are running our binary and are not

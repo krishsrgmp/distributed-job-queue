@@ -96,6 +96,7 @@ func (h *harness) check() []result {
 	h.reportWorkerPause()
 	h.reportLeaderPause()
 	h.reportPoison(st)
+	h.reportWorkerKill(st)
 	h.printJobTable(st)
 	return []result{
 		h.checkTerminal(st),
