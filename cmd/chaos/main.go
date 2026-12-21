@@ -41,8 +41,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"job-queue/internal/client"
-	pb "job-queue/proto"
 )
 
 // Exit codes.
@@ -286,7 +289,9 @@ func (h *harness) startCluster(ctx context.Context) error {
 	return nil
 }
 
-// submit sends the batch through the leader-following client.
+// submit sends the batch through the leader-following client, each job with
+// its own idempotency key, then probes submit deduplication on the live
+// cluster (see probeDedup).
 func (h *harness) submit(ctx context.Context) error {
 	c, err := client.New(coordinatorAddrs)
 	if err != nil {
@@ -294,25 +299,56 @@ func (h *harness) submit(ctx context.Context) error {
 	}
 	defer c.Close()
 
+	var firstKey string
+	var firstPayload []byte
 	for i := 1; i <= h.opt.jobs; i++ {
-		var id string
+		// One key per logical job, made before the client's retry loop.
+		key := uuid.NewString()
+		payload := []byte(fmt.Sprintf("chaos-%02d", i))
 		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := c.Call(callCtx, "SubmitJob", func(ctx context.Context, cl pb.JobQueueClient) error {
-			resp, err := cl.SubmitJob(ctx, &pb.SubmitJobRequest{Payload: []byte(fmt.Sprintf("chaos-%02d", i))})
-			if err != nil {
-				return err
-			}
-			id = resp.Id
-			return nil
-		})
+		id, _, err := c.SubmitWithKey(callCtx, key, payload, 0)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("submit job %d: %w", i, err)
+		}
+		if i == 1 {
+			firstKey, firstPayload = key, payload
 		}
 		h.submitted = append(h.submitted, id)
 	}
 	h.submittedAt = time.Now()
 	h.logf("submitted %d jobs", len(h.submitted))
+	return h.probeDedup(ctx, c, firstKey, firstPayload)
+}
+
+// probeDedup resubmits the first job with its own key, which must return that
+// job's id marked deduplicated, and then reuses the key with a different
+// payload, which must be refused with AlreadyExists. Neither may create a job;
+// check 1 fails on any row this run did not submit, so an extra job would show
+// up there. A probe that gets the wrong answer stops the run.
+func (h *harness) probeDedup(ctx context.Context, c *client.Client, key string, payload []byte) error {
+	want := h.submitted[0]
+
+	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	id, dedup, err := c.SubmitWithKey(callCtx, key, payload, 0)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("submit dedup probe: resubmitting job 1 with its key: %w", err)
+	}
+	if id != want || !dedup {
+		return fmt.Errorf("submit dedup probe: resubmitting job 1 with its key returned id=%s deduplicated=%t, want id=%s deduplicated=true",
+			id, dedup, want)
+	}
+	h.logf("submit dedup probe: job 1 resubmitted with its key -> same id %s, deduplicated=true", short(id))
+
+	callCtx, cancel = context.WithTimeout(ctx, 15*time.Second)
+	id, _, err = c.SubmitWithKey(callCtx, key, []byte("chaos-probe-different-payload"), 0)
+	cancel()
+	if status.Code(err) != codes.AlreadyExists {
+		return fmt.Errorf("submit dedup probe: reusing job 1's key with a different payload returned id=%q err=%v, want AlreadyExists",
+			id, err)
+	}
+	h.logf("submit dedup probe: job 1's key with a different payload -> refused: %v", err)
 	return nil
 }
 

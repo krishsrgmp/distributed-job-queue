@@ -204,13 +204,17 @@ func TestAckLineCarriesAttempt(t *testing.T) {
 	}
 }
 
-// Attempt is replicated state, so a node holding a different token must count
-// as diverged.
-func TestEqualRowsComparesAttempt(t *testing.T) {
+// Attempt and the idempotency key are replicated state, so a node holding a
+// different value must count as diverged.
+func TestEqualRowsComparesPhase2Columns(t *testing.T) {
 	a := []row{{ID: "1", Status: pb.JobStatus_RUNNING, Attempt: 2}}
 	b := []row{{ID: "1", Status: pb.JobStatus_RUNNING, Attempt: 1}}
 	if equalRows(a, b) {
 		t.Fatal("rows differing only in attempt compared equal")
+	}
+	c := []row{{ID: "1", Status: pb.JobStatus_RUNNING, Attempt: 2, Key: "k"}}
+	if equalRows(a, c) {
+		t.Fatal("rows differing only in idempotency key compared equal")
 	}
 }
 

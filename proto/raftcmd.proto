@@ -55,6 +55,11 @@ message Command {
   // leader resolves: Apply compares it with the replicated Job.attempt and
   // rejects the command when they differ, identically on every replica.
   int32 attempt = 8;
+
+  // CMD_SUBMIT only: the client's idempotency key, or empty. Apply checks it
+  // against the replicated key index, so every replica makes the same
+  // create-or-deduplicate decision, in log order.
+  string idempotency_key = 9;
 }
 
 // QueueSnapshot is the full replicated state of the queue, written by

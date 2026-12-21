@@ -71,7 +71,7 @@ func (f *FSM) Queue() *queue.Queue { return f.q }
 // That is how PollJob gets its job back on the leader.
 //
 // Domain errors (ErrNoJobAvailable, ErrJobNotFound, ErrBadTransition,
-// ErrStaleAttempt) are returned as values rather than treated as failures: they
+// ErrStaleAttempt, ErrIdempotencyConflict) are returned as values rather than treated as failures: they
 // are deterministic outcomes that every replica computes identically.
 func (f *FSM) Apply(l *raft.Log) any {
 	var cmd pb.Command
@@ -103,13 +103,29 @@ func (f *FSM) Apply(l *raft.Log) any {
 	}
 }
 
+// SubmitResult is what a CMD_SUBMIT entry returns to the leader. Job is the job
+// the submit resolved to, which for a deduplicated submit is the job the first
+// submit with that key created, not the one the leader generated an id for.
+// The handler must answer with Job.Id.
+type SubmitResult struct {
+	Job          *pb.Job
+	Deduplicated bool
+}
+
+// applySubmit creates the job, or resolves a retried submit to the job its
+// idempotency key already names. Deduplication happens here, inside Apply,
+// rather than as a check on the leader before proposing: a pre-check could not
+// see a submit with the same key that is proposed but not yet applied, and two
+// such retries would both create a job.
 func (f *FSM) applySubmit(cmd *pb.Command) any {
-	job, err := f.q.EnqueueWithID(cmd.Id, cmd.Payload, cmd.RunAfter)
+	job, deduplicated, err := f.q.EnqueueIdempotent(cmd.Id, cmd.IdempotencyKey, cmd.Payload, cmd.RunAfter)
 	if err != nil {
 		return err
 	}
-	f.persist("save job "+cmd.Id, func() error { return f.s.Save(job) })
-	return job
+	if !deduplicated {
+		f.persist("save job "+cmd.Id, func() error { return f.s.Save(job) })
+	}
+	return &SubmitResult{Job: job, Deduplicated: deduplicated}
 }
 
 func (f *FSM) applyPoll(cmd *pb.Command) any {

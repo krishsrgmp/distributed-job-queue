@@ -26,15 +26,31 @@ message Job {
   // retry_count, which counts failures and drives backoff, and which a
   // heartbeat rescue does not touch.
   int32     attempt     = 6;
+
+  // idempotency_key is the client's key from SubmitJobRequest, empty if it
+  // sent none. Kept on the job so snapshots and the database carry it and a
+  // node that catches up still recognises a retried submit.
+  string    idempotency_key = 7;
 }
 
 message SubmitJobRequest {
   bytes payload   = 1;
   int64 run_after = 2; // unix seconds; 0 = eligible immediately
+
+  // idempotency_key is optional (at most 256 bytes). A client generates one
+  // per logical job, once, outside its retry loop. Every submit carrying the
+  // same key gets the job the first one created rather than a new one.
+  // Reusing a key with a different payload or run_after is rejected with
+  // ALREADY_EXISTS.
+  string idempotency_key = 3;
 }
 
 message SubmitJobResponse {
   string id = 1;
+
+  // deduplicated is true when the key matched an existing job, so id is that
+  // job's id and nothing new was created.
+  bool deduplicated = 2;
 }
 
 message PollJobRequest {}

@@ -155,20 +155,40 @@ func (s *server) SubmitJob(_ context.Context, req *pb.SubmitJobRequest) (*pb.Sub
 	if len(req.Payload) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "payload is required")
 	}
+	if len(req.IdempotencyKey) > maxIdempotencyKey {
+		return nil, status.Errorf(codes.InvalidArgument, "idempotency_key is %d bytes; the limit is %d",
+			len(req.IdempotencyKey), maxIdempotencyKey)
+	}
 
 	// The id is generated here, before the command is proposed, so that every
 	// replica applying this entry inserts the same job.
-	data, id, err := fsm.EncodeSubmit(req.Payload, req.RunAfter)
+	data, id, err := fsm.EncodeSubmit(req.Payload, req.RunAfter, req.IdempotencyKey)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "%v", err)
 	}
-	if _, err := s.apply(data, id); err != nil {
+	resp, err := s.apply(data, id)
+	if err != nil {
 		return nil, err
 	}
+	res, ok := resp.(*fsm.SubmitResult)
+	if !ok {
+		return nil, status.Errorf(codes.Internal, "submit returned unexpected result %T", resp)
+	}
 
-	log.Printf("coordinator: submitted job id=%s payload=%q run_after=%d", id, req.Payload, req.RunAfter)
-	return &pb.SubmitJobResponse{Id: id}, nil
+	// Answer with the job Apply resolved to. For a deduplicated retry that is
+	// the job the first submit created, and the id generated above is unused.
+	if res.Deduplicated {
+		log.Printf("coordinator: deduplicated submit key=%q -> existing job id=%s", req.IdempotencyKey, res.Job.Id)
+	} else {
+		log.Printf("coordinator: submitted job id=%s payload=%q run_after=%d key=%q",
+			res.Job.Id, req.Payload, req.RunAfter, req.IdempotencyKey)
+	}
+	return &pb.SubmitJobResponse{Id: res.Job.Id, Deduplicated: res.Deduplicated}, nil
 }
+
+// maxIdempotencyKey bounds a client's key. Keys live in every job row and every
+// snapshot for good, so an unbounded one would be a way to bloat both.
+const maxIdempotencyKey = 256
 
 // PollJob transitions the next eligible job to RUNNING and returns it.
 func (s *server) PollJob(_ context.Context, _ *pb.PollJobRequest) (*pb.PollJobResponse, error) {
@@ -291,6 +311,8 @@ func grpcErrFromQueue(err error, id string) error {
 		return status.Errorf(codes.NotFound, "job %q not found", id)
 	case errors.Is(err, queue.ErrBadTransition):
 		return status.Errorf(codes.FailedPrecondition, "job %q is not in RUNNING state", id)
+	case errors.Is(err, queue.ErrIdempotencyConflict):
+		return status.Errorf(codes.AlreadyExists, "%v", err)
 	case errors.Is(err, queue.ErrStaleAttempt):
 		// FailedPrecondition, not Aborted: the client retries Aborted, and a
 		// superseded lease will never become current again.

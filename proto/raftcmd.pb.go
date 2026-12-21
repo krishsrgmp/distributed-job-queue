@@ -109,9 +109,13 @@ type Command struct {
 	// dispatched with. This is an input from the worker, not something the
 	// leader resolves: Apply compares it with the replicated Job.attempt and
 	// rejects the command when they differ, identically on every replica.
-	Attempt       int32 `protobuf:"varint,8,opt,name=attempt,proto3" json:"attempt,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Attempt int32 `protobuf:"varint,8,opt,name=attempt,proto3" json:"attempt,omitempty"`
+	// CMD_SUBMIT only: the client's idempotency key, or empty. Apply checks it
+	// against the replicated key index, so every replica makes the same
+	// create-or-deduplicate decision, in log order.
+	IdempotencyKey string `protobuf:"bytes,9,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Command) Reset() {
@@ -200,6 +204,13 @@ func (x *Command) GetAttempt() int32 {
 	return 0
 }
 
+func (x *Command) GetIdempotencyKey() string {
+	if x != nil {
+		return x.IdempotencyKey
+	}
+	return ""
+}
+
 // QueueSnapshot is the full replicated state of the queue, written by
 // FSM.Snapshot and read by FSM.Restore. Heartbeats are deliberately absent:
 // they are leader-local liveness state, rebuilt on promotion rather than
@@ -264,7 +275,7 @@ var File_proto_raftcmd_proto protoreflect.FileDescriptor
 
 const file_proto_raftcmd_proto_rawDesc = "" +
 	"\n" +
-	"\x13proto/raftcmd.proto\x12\x05queue\x1a\x11proto/queue.proto\"\xd7\x01\n" +
+	"\x13proto/raftcmd.proto\x12\x05queue\x1a\x11proto/queue.proto\"\x80\x02\n" +
 	"\aCommand\x12&\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x12.queue.CommandTypeR\x04type\x12\x19\n" +
 	"\bnow_unix\x18\x02 \x01(\x03R\anowUnix\x12\x0e\n" +
@@ -273,7 +284,8 @@ const file_proto_raftcmd_proto_rawDesc = "" +
 	"\trun_after\x18\x05 \x01(\x03R\brunAfter\x12\x16\n" +
 	"\x06reason\x18\x06 \x01(\tR\x06reason\x12\x10\n" +
 	"\x03ids\x18\a \x03(\tR\x03ids\x12\x18\n" +
-	"\aattempt\x18\b \x01(\x05R\aattempt\"E\n" +
+	"\aattempt\x18\b \x01(\x05R\aattempt\x12'\n" +
+	"\x0fidempotency_key\x18\t \x01(\tR\x0eidempotencyKey\"E\n" +
 	"\rQueueSnapshot\x12\x1e\n" +
 	"\x04jobs\x18\x01 \x03(\v2\n" +
 	".queue.JobR\x04jobs\x12\x14\n" +

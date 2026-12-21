@@ -151,9 +151,9 @@ func TestSingleNodeClusterSurvivesRestart(t *testing.T) {
 	waitForLeader(t, node)
 
 	// Submit two jobs, dispatch one, complete it.
-	submitData, submittedID, err := fsm.EncodeSubmit([]byte("first"), 0)
+	submitData, submittedID, err := fsm.EncodeSubmit([]byte("first"), 0, "")
 	applyCmd(t, node, submitData, err)
-	secondData, secondID, err := fsm.EncodeSubmit([]byte("second"), 0)
+	secondData, secondID, err := fsm.EncodeSubmit([]byte("second"), 0, "")
 	applyCmd(t, node, secondData, err)
 
 	pollData, err := fsm.EncodePoll()
@@ -228,7 +228,7 @@ func TestBootstrapIsIgnoredOnANodeWithExistingState(t *testing.T) {
 	node, _, st := startNode(t, spec, dataDir)
 	waitForLeader(t, node)
 
-	data, id, err := fsm.EncodeSubmit([]byte("payload"), 0)
+	data, id, err := fsm.EncodeSubmit([]byte("payload"), 0, "")
 	applyCmd(t, node, data, err)
 
 	node.Shutdown()

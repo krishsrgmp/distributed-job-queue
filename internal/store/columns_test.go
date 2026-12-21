@@ -53,10 +53,10 @@ func TestAttemptRoundTripsThroughEveryWritePath(t *testing.T) {
 	}
 }
 
-// A node upgraded in place opens a database created before the attempt column
-// existed. Open must add the column, keep the existing rows (attempt 0), and
+// A node upgraded in place opens a database created before Phase 2's columns
+// existed. Open must add them, keep the existing rows (attempt 0, no key), and
 // leave every write path working. Opening it a second time must be a no-op.
-func TestOpenAddsAttemptColumnToAnOldDatabase(t *testing.T) {
+func TestOpenAddsPhase2ColumnsToAnOldDatabase(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "jobs.db")
 
 	// The schema exactly as it was before Phase 2.
@@ -101,10 +101,38 @@ func TestOpenAddsAttemptColumnToAnOldDatabase(t *testing.T) {
 			if err := st.UpdateStatus(got); err != nil {
 				t.Fatalf("UpdateStatus on a migrated row: %v", err)
 			}
-			if err := st.Save(&pb.Job{Id: "new", Payload: []byte("n"), Attempt: 1}); err != nil {
+			if err := st.Save(&pb.Job{Id: "new", Payload: []byte("n"), Attempt: 1, IdempotencyKey: "k"}); err != nil {
 				t.Fatalf("Save on a migrated database: %v", err)
 			}
+		} else if got, _ := st.GetByID("new"); got == nil || got.IdempotencyKey != "k" {
+			t.Fatalf("round 2: row saved after migration = %v, want key k", got)
 		}
 		st.Close()
+	}
+}
+
+// The idempotency key is written once at submit and must survive everything
+// after it: status updates (which do not write it) and a snapshot restore.
+func TestIdempotencyKeyIsWrittenOnceAndKept(t *testing.T) {
+	st := openTemp(t)
+
+	job := &pb.Job{Id: "a", Payload: []byte("p"), IdempotencyKey: "key-1"}
+	if err := st.Save(job); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	update := &pb.Job{Id: "a", Status: pb.JobStatus_RUNNING, Attempt: 1} // no key on the update
+	if err := st.UpdateStatus(update); err != nil {
+		t.Fatalf("UpdateStatus: %v", err)
+	}
+	if got, _ := st.GetByID("a"); got.IdempotencyKey != "key-1" || got.Attempt != 1 {
+		t.Fatalf("after UpdateStatus: key=%q attempt=%d, want key-1 and attempt 1", got.IdempotencyKey, got.Attempt)
+	}
+
+	if err := st.ReplaceAll([]*pb.Job{{Id: "b", Payload: []byte("q"), IdempotencyKey: "key-2"}}); err != nil {
+		t.Fatalf("ReplaceAll: %v", err)
+	}
+	if got, _ := st.GetByID("b"); got == nil || got.IdempotencyKey != "key-2" {
+		t.Fatalf("after ReplaceAll: %v, want key-2", got)
 	}
 }

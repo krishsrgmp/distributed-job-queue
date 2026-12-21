@@ -21,15 +21,18 @@ import (
 // failing loudly.
 
 // EncodeSubmit builds a submit command and returns it alongside the job id it
-// generated, which the handler needs for its response.
-func EncodeSubmit(payload []byte, runAfter int64) ([]byte, string, error) {
+// generated. key is the client's idempotency key, passed through as given (or
+// empty). If Apply deduplicates the submit, the generated id is never used, so
+// the handler must answer with the id in Apply's SubmitResult, not this one.
+func EncodeSubmit(payload []byte, runAfter int64, key string) ([]byte, string, error) {
 	id := uuid.NewString()
 	data, err := encode(&pb.Command{
-		Type:     pb.CommandType_CMD_SUBMIT,
-		NowUnix:  time.Now().Unix(),
-		Id:       id,
-		Payload:  payload,
-		RunAfter: runAfter,
+		Type:           pb.CommandType_CMD_SUBMIT,
+		NowUnix:        time.Now().Unix(),
+		Id:             id,
+		Payload:        payload,
+		RunAfter:       runAfter,
+		IdempotencyKey: key,
 	})
 	if err != nil {
 		return nil, "", err

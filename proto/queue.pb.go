@@ -89,9 +89,13 @@ type Job struct {
 	// SendHeartbeat must present the attempt they were given. Kept separate from
 	// retry_count, which counts failures and drives backoff, and which a
 	// heartbeat rescue does not touch.
-	Attempt       int32 `protobuf:"varint,6,opt,name=attempt,proto3" json:"attempt,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Attempt int32 `protobuf:"varint,6,opt,name=attempt,proto3" json:"attempt,omitempty"`
+	// idempotency_key is the client's key from SubmitJobRequest, empty if it
+	// sent none. Kept on the job so snapshots and the database carry it and a
+	// node that catches up still recognises a retried submit.
+	IdempotencyKey string `protobuf:"bytes,7,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Job) Reset() {
@@ -166,12 +170,25 @@ func (x *Job) GetAttempt() int32 {
 	return 0
 }
 
+func (x *Job) GetIdempotencyKey() string {
+	if x != nil {
+		return x.IdempotencyKey
+	}
+	return ""
+}
+
 type SubmitJobRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Payload       []byte                 `protobuf:"bytes,1,opt,name=payload,proto3" json:"payload,omitempty"`
-	RunAfter      int64                  `protobuf:"varint,2,opt,name=run_after,json=runAfter,proto3" json:"run_after,omitempty"` // unix seconds; 0 = eligible immediately
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Payload  []byte                 `protobuf:"bytes,1,opt,name=payload,proto3" json:"payload,omitempty"`
+	RunAfter int64                  `protobuf:"varint,2,opt,name=run_after,json=runAfter,proto3" json:"run_after,omitempty"` // unix seconds; 0 = eligible immediately
+	// idempotency_key is optional (at most 256 bytes). A client generates one
+	// per logical job, once, outside its retry loop. Every submit carrying the
+	// same key gets the job the first one created rather than a new one.
+	// Reusing a key with a different payload or run_after is rejected with
+	// ALREADY_EXISTS.
+	IdempotencyKey string `protobuf:"bytes,3,opt,name=idempotency_key,json=idempotencyKey,proto3" json:"idempotency_key,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SubmitJobRequest) Reset() {
@@ -218,9 +235,19 @@ func (x *SubmitJobRequest) GetRunAfter() int64 {
 	return 0
 }
 
+func (x *SubmitJobRequest) GetIdempotencyKey() string {
+	if x != nil {
+		return x.IdempotencyKey
+	}
+	return ""
+}
+
 type SubmitJobResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Id    string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	// deduplicated is true when the key matched an existing job, so id is that
+	// job's id and nothing new was created.
+	Deduplicated  bool `protobuf:"varint,2,opt,name=deduplicated,proto3" json:"deduplicated,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -260,6 +287,13 @@ func (x *SubmitJobResponse) GetId() string {
 		return x.Id
 	}
 	return ""
+}
+
+func (x *SubmitJobResponse) GetDeduplicated() bool {
+	if x != nil {
+		return x.Deduplicated
+	}
+	return false
 }
 
 type PollJobRequest struct {
@@ -683,7 +717,7 @@ var File_proto_queue_proto protoreflect.FileDescriptor
 
 const file_proto_queue_proto_rawDesc = "" +
 	"\n" +
-	"\x11proto/queue.proto\x12\x05queue\"\xb1\x01\n" +
+	"\x11proto/queue.proto\x12\x05queue\"\xda\x01\n" +
 	"\x03Job\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x18\n" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12(\n" +
@@ -691,12 +725,15 @@ const file_proto_queue_proto_rawDesc = "" +
 	"\vretry_count\x18\x04 \x01(\x05R\n" +
 	"retryCount\x12\x1b\n" +
 	"\trun_after\x18\x05 \x01(\x03R\brunAfter\x12\x18\n" +
-	"\aattempt\x18\x06 \x01(\x05R\aattempt\"I\n" +
+	"\aattempt\x18\x06 \x01(\x05R\aattempt\x12'\n" +
+	"\x0fidempotency_key\x18\a \x01(\tR\x0eidempotencyKey\"r\n" +
 	"\x10SubmitJobRequest\x12\x18\n" +
 	"\apayload\x18\x01 \x01(\fR\apayload\x12\x1b\n" +
-	"\trun_after\x18\x02 \x01(\x03R\brunAfter\"#\n" +
+	"\trun_after\x18\x02 \x01(\x03R\brunAfter\x12'\n" +
+	"\x0fidempotency_key\x18\x03 \x01(\tR\x0eidempotencyKey\"G\n" +
 	"\x11SubmitJobResponse\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\tR\x02id\"\x10\n" +
+	"\x02id\x18\x01 \x01(\tR\x02id\x12\"\n" +
+	"\fdeduplicated\x18\x02 \x01(\bR\fdeduplicated\"\x10\n" +
 	"\x0ePollJobRequest\"/\n" +
 	"\x0fPollJobResponse\x12\x1c\n" +
 	"\x03job\x18\x01 \x01(\v2\n" +

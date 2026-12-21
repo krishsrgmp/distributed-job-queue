@@ -67,7 +67,7 @@ func dumpDB(t *testing.T, path string) []string {
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`SELECT id, status, retry_count, run_after, attempt FROM jobs ORDER BY id`)
+	rows, err := db.Query(`SELECT id, status, retry_count, run_after, attempt, idempotency_key FROM jobs ORDER BY id`)
 	if err != nil {
 		t.Fatalf("query %s: %v", path, err)
 	}
@@ -76,13 +76,14 @@ func dumpDB(t *testing.T, path string) []string {
 	var out []string
 	for rows.Next() {
 		var (
-			id                               string
+			id, key                          string
 			status, retry, runAfter, attempt int64
 		)
-		if err := rows.Scan(&id, &status, &retry, &runAfter, &attempt); err != nil {
+		if err := rows.Scan(&id, &status, &retry, &runAfter, &attempt, &key); err != nil {
 			t.Fatalf("scan: %v", err)
 		}
-		out = append(out, fmt.Sprintf("%s status=%d retry=%d run_after=%d attempt=%d", id, status, retry, runAfter, attempt))
+		out = append(out, fmt.Sprintf("%s status=%d retry=%d run_after=%d attempt=%d key=%s",
+			id, status, retry, runAfter, attempt, key))
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("rows: %v", err)
@@ -93,8 +94,8 @@ func dumpDB(t *testing.T, path string) []string {
 // dbLine renders an in-memory job the way dumpDB renders its row, so the two
 // can be compared line by line.
 func dbLine(j *pb.Job) string {
-	return fmt.Sprintf("%s status=%d retry=%d run_after=%d attempt=%d",
-		j.Id, int32(j.Status), j.RetryCount, j.RunAfter, j.Attempt)
+	return fmt.Sprintf("%s status=%d retry=%d run_after=%d attempt=%d key=%s",
+		j.Id, int32(j.Status), j.RetryCount, j.RunAfter, j.Attempt, j.IdempotencyKey)
 }
 
 func dumpQueue(t *testing.T, f *FSM) []string {
@@ -102,8 +103,8 @@ func dumpQueue(t *testing.T, f *FSM) []string {
 	jobs, order := f.q.Export()
 	out := make([]string, 0, len(jobs)+1)
 	for _, j := range jobs {
-		out = append(out, fmt.Sprintf("%s status=%v retry=%d run_after=%d attempt=%d payload=%s",
-			j.Id, j.Status, j.RetryCount, j.RunAfter, j.Attempt, j.Payload))
+		out = append(out, fmt.Sprintf("%s status=%v retry=%d run_after=%d attempt=%d key=%s payload=%s",
+			j.Id, j.Status, j.RetryCount, j.RunAfter, j.Attempt, j.IdempotencyKey, j.Payload))
 	}
 	out = append(out, "order="+strings.Join(order, ","))
 	return out
@@ -443,7 +444,7 @@ func TestApplyReturnsResultsTheLeaderNeeds(t *testing.T) {
 }
 
 func TestEncodersStampIdAndClock(t *testing.T) {
-	data, id, err := EncodeSubmit([]byte("p"), 42)
+	data, id, err := EncodeSubmit([]byte("p"), 42, "key-1")
 	if err != nil {
 		t.Fatalf("EncodeSubmit: %v", err)
 	}
@@ -460,12 +461,12 @@ func TestEncodersStampIdAndClock(t *testing.T) {
 	if c.NowUnix == 0 {
 		t.Fatal("EncodeSubmit left now_unix zero — every delayed job would become eligible")
 	}
-	if c.RunAfter != 42 || string(c.Payload) != "p" || c.Type != pb.CommandType_CMD_SUBMIT {
+	if c.RunAfter != 42 || string(c.Payload) != "p" || c.IdempotencyKey != "key-1" || c.Type != pb.CommandType_CMD_SUBMIT {
 		t.Fatalf("unexpected command: %v", &c)
 	}
 
 	// Two submits must never collide.
-	_, id2, err := EncodeSubmit([]byte("p"), 0)
+	_, id2, err := EncodeSubmit([]byte("p"), 0, "")
 	if err != nil {
 		t.Fatalf("EncodeSubmit: %v", err)
 	}

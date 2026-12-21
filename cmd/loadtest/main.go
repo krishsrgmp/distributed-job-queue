@@ -93,17 +93,9 @@ func main() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
-			var id string
-			err := c.Call(ctx, "SubmitJob", func(ctx context.Context, cl pb.JobQueueClient) error {
-				resp, err := cl.SubmitJob(ctx, &pb.SubmitJobRequest{
-					Payload: []byte(fmt.Sprintf("loadtest-job-%d", i)),
-				})
-				if err != nil {
-					return err
-				}
-				id = resp.Id
-				return nil
-			})
+			// Submit generates this job's idempotency key once, so its
+			// internal retries cannot create a duplicate job.
+			id, _, err := c.Submit(ctx, []byte(fmt.Sprintf("loadtest-job-%d", i)), 0)
 			now := time.Now()
 			if err != nil {
 				mu.Lock()

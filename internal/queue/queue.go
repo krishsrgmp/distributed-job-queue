@@ -2,6 +2,7 @@
 package queue
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"sort"
@@ -24,6 +25,12 @@ var (
 	// caller's lease is superseded. It is returned wrapped with the job's
 	// current attempt; match it with errors.Is.
 	ErrStaleAttempt = errors.New("queue: stale attempt")
+
+	// ErrIdempotencyConflict rejects a submit whose idempotency key already
+	// belongs to a job with a different payload: one key used for two logical
+	// jobs, which is a client bug. Returning the old job instead would quietly
+	// drop the new request. It is returned wrapped; match it with errors.Is.
+	ErrIdempotencyConflict = errors.New("queue: idempotency key reused with a different payload")
 )
 
 // staleAttempt builds the ErrStaleAttempt error for a job. The message depends
@@ -52,6 +59,9 @@ const maxRetries = 3
 // change it. The increment and the checks read only replicated job state, so
 // every replica agrees on them.
 //
+// keys indexes jobs by their submit idempotency key. It is derived from jobs
+// (each job carries its key), so it is not snapshotted: Import rebuilds it.
+//
 // heartbeats is NOT replicated. It is leader-local liveness state, deliberately
 // kept out of the Raft log and out of snapshots because heartbeats are
 // high-volume and ephemeral. A node that gains leadership calls ResetHeartbeats
@@ -60,6 +70,7 @@ type Queue struct {
 	mu         sync.Mutex
 	jobs       map[string]*pb.Job   // replicated: keyed by id
 	order      []string             // replicated: insertion order for FIFO polling
+	keys       map[string]string    // derived from jobs: idempotency key -> job id
 	heartbeats map[string]time.Time // local only: last heartbeat per RUNNING job id
 }
 
@@ -67,6 +78,7 @@ type Queue struct {
 func New() *Queue {
 	return &Queue{
 		jobs:       make(map[string]*pb.Job),
+		keys:       make(map[string]string),
 		heartbeats: make(map[string]time.Time),
 	}
 }
@@ -92,20 +104,59 @@ func (q *Queue) EnqueueDelayed(payload []byte, runAfter int64) (*pb.Job, error) 
 //
 // It returns a clone; the caller never holds a pointer into queue state.
 func (q *Queue) EnqueueWithID(id string, payload []byte, runAfter int64) (*pb.Job, error) {
-	job := &pb.Job{
-		Id:         id,
-		Payload:    payload,
-		Status:     pb.JobStatus_PENDING,
-		RetryCount: 0,
-		RunAfter:   runAfter,
-	}
+	job, _, err := q.EnqueueIdempotent(id, "", payload, runAfter)
+	return job, err
+}
 
+// EnqueueIdempotent is EnqueueWithID with an optional client idempotency key.
+//
+// With an empty key it always creates the job. With a key that no job has
+// yet, it creates the job and records the key. With a key that already
+// belongs to a job:
+//
+//   - same payload: nothing is created, and it returns a clone of the
+//     existing job with deduplicated = true. This is a client retrying a
+//     submit whose first attempt did commit. id, generated fresh by the
+//     leader for this retry, goes unused.
+//   - different payload: ErrIdempotencyConflict (wrapped), nothing created.
+//
+// run_after is deliberately not compared. The job's RunAfter is rewritten by
+// backoff (FailAt) and by a heartbeat rescue (RequeueStaleAt), so it no longer
+// holds what the client sent, and comparing it would reject a genuine retry
+// that arrives after the job has failed once.
+//
+// The decision reads only replicated state (the jobs, and the key index
+// derived from them) and the command's own fields, so every replica makes the
+// same one. Two submits racing with the same key are ordered by the log: the
+// first creates the job and the second is deduplicated, on every node.
+func (q *Queue) EnqueueIdempotent(id, key string, payload []byte, runAfter int64) (job *pb.Job, deduplicated bool, err error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	if key != "" {
+		if existingID, ok := q.keys[key]; ok {
+			existing := q.jobs[existingID]
+			if !bytes.Equal(existing.Payload, payload) {
+				return nil, false, fmt.Errorf("%w: key %q belongs to job %s", ErrIdempotencyConflict, key, existingID)
+			}
+			return proto.Clone(existing).(*pb.Job), true, nil
+		}
+	}
+
+	job = &pb.Job{
+		Id:             id,
+		Payload:        payload,
+		Status:         pb.JobStatus_PENDING,
+		RetryCount:     0,
+		RunAfter:       runAfter,
+		IdempotencyKey: key,
+	}
 	q.jobs[id] = job
 	q.order = append(q.order, id)
-	return proto.Clone(job).(*pb.Job), nil
+	if key != "" {
+		q.keys[key] = id
+	}
+	return proto.Clone(job).(*pb.Job), false, nil
 }
 
 // EnqueueExisting inserts a pre-constructed job (e.g. replayed from the store)
@@ -120,6 +171,9 @@ func (q *Queue) EnqueueExisting(job *pb.Job) error {
 	}
 	q.jobs[job.Id] = job
 	q.order = append(q.order, job.Id)
+	if job.IdempotencyKey != "" {
+		q.keys[job.IdempotencyKey] = job.Id
+	}
 	return nil
 }
 
@@ -425,13 +479,19 @@ func (q *Queue) Export() ([]*pb.Job, []string) {
 // Import replaces all replicated state with the supplied snapshot, discarding
 // whatever was there. Heartbeats are cleared rather than restored: they are
 // local state, and a node restoring a snapshot has no claim about liveness.
+// The idempotency key index is rebuilt from the jobs' own keys, so a node that
+// catches up from a snapshot still deduplicates a retried submit.
 func (q *Queue) Import(jobs []*pb.Job, order []string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	q.jobs = make(map[string]*pb.Job, len(jobs))
+	q.keys = make(map[string]string)
 	for _, job := range jobs {
 		q.jobs[job.Id] = proto.Clone(job).(*pb.Job)
+		if job.IdempotencyKey != "" {
+			q.keys[job.IdempotencyKey] = job.Id
+		}
 	}
 	q.order = make([]string, len(order))
 	copy(q.order, order)
