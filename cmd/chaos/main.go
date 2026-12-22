@@ -29,6 +29,7 @@
 //	go run ./cmd/chaos --scenario leader-pause
 //	go run ./cmd/chaos --scenario poison
 //	go run ./cmd/chaos --scenario worker-kill
+//	go run ./cmd/chaos --scenario leader-kills
 //
 // Each run wipes data/ and logs/ before starting the cluster.
 package main
@@ -69,7 +70,10 @@ var (
 	raftAddrs        = []string{"127.0.0.1:51051", "127.0.0.1:51052", "127.0.0.1:51053"}
 )
 
-var scenarios = map[string]bool{"none": true, "worker-pause": true, "leader-pause": true, "poison": true, "worker-kill": true}
+var scenarios = map[string]bool{
+	"none": true, "worker-pause": true, "leader-pause": true, "poison": true,
+	"worker-kill": true, "leader-kills": true,
+}
 
 // size is how big a scenario's run is, unless a flag says otherwise.
 type size struct {
@@ -136,7 +140,7 @@ func parseFlags(args []string) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("chaos", flag.ContinueOnError)
 	fs.StringVar(&o.root, "root", ".", "repository root (holds start-system.sh)")
-	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison | worker-kill")
+	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison | worker-kill | leader-kills")
 	// These five default to the scenario's own size, so they show no default here.
 	fs.IntVar(&o.jobs, "jobs", 0, "jobs to submit (default: the scenario's)")
 	fs.IntVar(&o.workers, "workers", 0, "workers to start (default: the scenario's)")
@@ -209,6 +213,7 @@ type harness struct {
 	lp *leaderPause // set by the leader-pause scenario
 	pr *poisonRun   // set by the poison scenario
 	wk *workerKill  // set by the worker-kill scenario
+	lk *leaderKills // set by the leader-kills scenario
 }
 
 func (h *harness) logf(format string, args ...any) {
@@ -295,6 +300,10 @@ func (h *harness) execute(ctx context.Context) error {
 		}
 	case "worker-kill":
 		if err := h.runWorkerKill(ctx); err != nil {
+			return err
+		}
+	case "leader-kills":
+		if err := h.runLeaderKills(ctx); err != nil {
 			return err
 		}
 	}

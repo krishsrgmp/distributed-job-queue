@@ -90,15 +90,17 @@ func (h *harness) gather() *state {
 }
 
 // check gathers the settled state, prints a per-job table, and runs the five
-// invariant checks, then the check that nothing died on its own.
+// invariant checks, then the check that nothing died on its own and any the
+// scenario adds.
 func (h *harness) check() []result {
 	st := h.gather()
 	h.reportWorkerPause()
 	h.reportLeaderPause()
 	h.reportPoison(st)
 	h.reportWorkerKill(st)
+	h.reportLeaderKills(st)
 	h.printJobTable(st)
-	return []result{
+	results := []result{
 		h.checkTerminal(st),
 		h.checkAcks(st),
 		h.checkEffects(st),
@@ -106,6 +108,10 @@ func (h *harness) check() []result {
 		h.checkRescues(st),
 		h.checkExits(),
 	}
+	if h.lk != nil {
+		results = append(results, h.checkLeaderKills())
+	}
+	return results
 }
 
 // checkExits: no process died unless the harness killed it. A crash is a bug

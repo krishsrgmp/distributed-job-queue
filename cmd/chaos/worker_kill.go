@@ -127,38 +127,15 @@ func (h *harness) workerKillReport(st *state) []string {
 	rescues := ev.explain(ev.rescuedIn(st.ref))
 	rescued := map[lease]bool{}
 	midPoll := map[string]lease{} // killed worker -> the dispatch it never logged
-	counts := map[cause]int{}
-	unclear := 0
 	for _, rs := range rescues {
 		rescued[rs.lease] = true
-		if len(rs.matches) != 1 {
-			unclear++
-			continue
-		}
-		m := rs.matches[0]
-		counts[m.cause]++
-		if m.cause == causeKilledMidPoll {
-			midPoll[m.detail] = rs.lease
+		if len(rs.matches) == 1 && rs.matches[0].cause == causeKilledMidPoll {
+			midPoll[rs.matches[0].detail] = rs.lease
 		}
 	}
 	final := map[string]row{}
-	redispatched := 0
-	var capped []string
 	for _, r := range st.ref {
 		final[r.ID] = r
-		if r.Attempt > 1 {
-			redispatched++
-		}
-		if r.Status == pb.JobStatus_PERMANENTLY_FAILED && r.Rescues >= queue.MaxRescues {
-			capped = append(capped, short(r.ID))
-		}
-	}
-	runs := map[string]int{}
-	refinished := 0
-	for _, rec := range st.records {
-		if runs[rec.JobID]++; runs[rec.JobID] == 2 {
-			refinished++
-		}
 	}
 
 	busy := 0
@@ -185,22 +162,64 @@ func (h *harness) workerKillReport(st *state) []string {
 	}
 
 	addf("kills: %d (%d of a worker holding a job, %d of one holding nothing)", len(h.wk.kills), busy, len(h.wk.kills)-busy)
-	byCause := fmt.Sprintf("rescues: %d", len(rescues))
+	addf("%s", tallyRescues(rescues))
+	rr := countReruns(st)
+	addf("jobs dispatched more than once: %d", rr.redispatched)
+	addf("jobs whose work finished more than once: %d", rr.refinished)
+	if len(rr.capped) == 0 {
+		addf("jobs that hit the rescue cap: 0")
+	} else {
+		addf("jobs that hit the rescue cap: %d (%s); check 5 says whether kills explain them", len(rr.capped), strings.Join(rr.capped, ", "))
+	}
+	return out
+}
+
+// tallyRescues counts rescues by cause, on one line.
+func tallyRescues(rescues []*rescue) string {
+	counts := map[cause]int{}
+	unclear := 0
+	for _, rs := range rescues {
+		if len(rs.matches) == 1 {
+			counts[rs.matches[0].cause]++
+		} else {
+			unclear++
+		}
+	}
+	out := fmt.Sprintf("rescues: %d", len(rescues))
 	for _, c := range allCauses {
 		if counts[c] > 0 {
-			byCause += fmt.Sprintf("; %d %s", counts[c], c)
+			out += fmt.Sprintf("; %d %s", counts[c], c)
 		}
 	}
 	if unclear > 0 {
-		byCause += fmt.Sprintf("; %d without exactly one cause (see check 5)", unclear)
-	}
-	addf("%s", byCause)
-	addf("jobs dispatched more than once: %d", redispatched)
-	addf("jobs whose work finished more than once: %d", refinished)
-	if len(capped) == 0 {
-		addf("jobs that hit the rescue cap: 0")
-	} else {
-		addf("jobs that hit the rescue cap: %d (%s); check 5 says whether kills explain them", len(capped), strings.Join(capped, ", "))
+		out += fmt.Sprintf("; %d without exactly one cause (see check 5)", unclear)
 	}
 	return out
+}
+
+// reruns counts the jobs that did not go through in one clean run. Dispatched
+// twice and finished twice are different: a killed worker's work may never have
+// finished.
+type reruns struct {
+	redispatched, refinished int
+	capped                   []string // short ids of jobs that hit the rescue cap
+}
+
+func countReruns(st *state) reruns {
+	var rr reruns
+	for _, r := range st.ref {
+		if r.Attempt > 1 {
+			rr.redispatched++
+		}
+		if r.Status == pb.JobStatus_PERMANENTLY_FAILED && r.Rescues >= queue.MaxRescues {
+			rr.capped = append(rr.capped, short(r.ID))
+		}
+	}
+	runs := map[string]int{}
+	for _, rec := range st.records {
+		if runs[rec.JobID]++; runs[rec.JobID] == 2 {
+			rr.refinished++
+		}
+	}
+	return rr
 }

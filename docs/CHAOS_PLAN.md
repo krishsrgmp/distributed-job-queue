@@ -202,7 +202,23 @@ results give measured counts only.
   whether jobs were in flight, and any rescue with no worker dead (reported, not failed).
 - **Timing catch-up:** measure it from the restart. `proveCaughtUp` logs the time from its marker's
   submit, which leaves out the node's startup and any wait before the submit.
-- **Pass:** checks 1-5, five kills, and catch-up proved before each next kill.
+- **Pass:** checks 1-5, five kills, and catch-up proved before each next kill. The last two are an
+  unnumbered line after the checks.
+- If no single leader appears within 60 s, or a node does not catch up, the kills stop and the run
+  fails. The checks still run, so the failure comes with their evidence.
+- The time to a new leader is when the harness sees the line, within a 0.1 s poll or a little more.
+  It is not the failover time, which Stage 5 measures from an acknowledged write.
+
+**Tests** (`cmd/chaos/leader_kills_test.go`): the five rounds against real child processes with a
+stand-in election (who is killed, the outage recorded before the kill and ended by the right line,
+all nodes back before each proof); a node that does not catch up; an interrupt; no leader and two;
+the scenario's own pass line; the report's rescues.
+
+**What the Stage 2 run did not show.** All five kills passed, but no job was rescued, so the two
+outage causes in check 5 are still covered only by unit tests. A lost poll needs the kill to land
+between a dispatch committing and its reply. A lost report needs all 12 of a worker's tries to
+fail: one succeeded on its 12th. Stage 4's 30 s outage should force lost reports. Nothing planned
+forces a lost poll.
 
 ### Stage 3: `follower-kill`
 
@@ -319,7 +335,7 @@ before it starts.
 | 0b | `cmd/chaos/spawn.go`, `procs.go`, `leader_pause.go`, `main.go`, `checks.go` | `none`, `leader-pause`, one-off smoke run |
 | 0c | `cmd/chaos/rescues.go`, `checks.go`, `main.go`, `procs.go`, `leader_pause.go` | all four existing scenarios |
 | 1 | `cmd/chaos/worker_kill.go`, `main.go`, `checks.go`, `rescues.go` | `worker-kill`; first a short one with `--jobs 60` |
-| 2 | `cmd/chaos/leader_kills.go` | `leader-kills` |
+| 2 | `cmd/chaos/leader_kills.go`, `main.go`, `checks.go`, `worker_kill.go` | `leader-kills` |
 | 3 | `cmd/chaos/follower_kill.go` | `follower-kill` |
 | 4 | `cmd/chaos/quorum_loss.go`, `probe.go` (direct submits) | `quorum-loss` |
 | 5 | `cmd/chaos/failover_time.go` | `failover-time --trials 3`, then 20 |
