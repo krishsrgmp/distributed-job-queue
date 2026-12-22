@@ -462,7 +462,7 @@ func TestScenarioDefaults(t *testing.T) {
 	}
 
 	// A size without a scenario behind it would run no fault and pass.
-	if _, err := parseFlags([]string{"--scenario", "follower-kill"}); err == nil {
+	if _, err := parseFlags([]string{"--scenario", "quorum-loss"}); err == nil {
 		t.Fatal("a scenario that is not built yet was accepted")
 	}
 }

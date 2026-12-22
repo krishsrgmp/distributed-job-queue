@@ -230,11 +230,25 @@ This is the only scenario that restarts a node from a snapshot, so it waits for 
   submission and the snapshot within 60 s of that, out of a run of about 5 minutes. The wait is
   limited to 4 minutes after submission. If no follower has a snapshot by then, the run fails with
   that reason and kills nothing.
+  In the Stage 3 run the first follower's snapshot came 105 s after submission, at index 1051, and
+  the last job finished at 305 s.
 - **Pass:** checks 1-5; `fsm: restored N job(s) from snapshot` in the follower's log after the
   restart; no new "became leader" or "lost leadership" line on any node; and jobs still completing
   while the follower was down.
+  These are four unnumbered lines after the checks. "No new" counts from just before the kill to the
+  end of the run, and matches only the coordinator's own lines: Raft's DEBUG lines also say "lost
+  leadership", on followers that never led.
 - **Report:** the snapshot index, the number of jobs restored and the catch-up time. As in Stage 2,
   measure catch-up from the restart, not from the time `proveCaughtUp` logs.
+- As in Stage 2, if the cluster does not do its part the scenario stops and the checks still run. It
+  also stops, having killed nothing, if every job finishes before a follower has a snapshot.
+- A follower's death is not recorded as an outage, since the leader keeps its quorum. A rescue in
+  this scenario would have no cause, and check 5 would fail it.
+
+**Tests** (`cmd/chaos/follower_kill_test.go`): the scenario against real child processes (the leader's
+own snapshot is ignored, the downtime, jobs completing meanwhile); no snapshot in time; the jobs
+running out first; a node that does not catch up; an interrupt; each pass line failing alone, with
+Raft's DEBUG line and the dead process's "restored" line both ignored.
 
 ### Stage 4: `quorum-loss`
 
@@ -336,7 +350,7 @@ before it starts.
 | 0c | `cmd/chaos/rescues.go`, `checks.go`, `main.go`, `procs.go`, `leader_pause.go` | all four existing scenarios |
 | 1 | `cmd/chaos/worker_kill.go`, `main.go`, `checks.go`, `rescues.go` | `worker-kill`; first a short one with `--jobs 60` |
 | 2 | `cmd/chaos/leader_kills.go`, `main.go`, `checks.go`, `worker_kill.go` | `leader-kills` |
-| 3 | `cmd/chaos/follower_kill.go` | `follower-kill` |
+| 3 | `cmd/chaos/follower_kill.go`, `main.go`, `checks.go` | `follower-kill` |
 | 4 | `cmd/chaos/quorum_loss.go`, `probe.go` (direct submits) | `quorum-loss` |
 | 5 | `cmd/chaos/failover_time.go` | `failover-time --trials 3`, then 20 |
 | 6 | `cmd/chaos/leader_pause.go` | `leader-pause` with and without the hold |

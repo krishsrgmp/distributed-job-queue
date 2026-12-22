@@ -30,6 +30,7 @@
 //	go run ./cmd/chaos --scenario poison
 //	go run ./cmd/chaos --scenario worker-kill
 //	go run ./cmd/chaos --scenario leader-kills
+//	go run ./cmd/chaos --scenario follower-kill
 //
 // Each run wipes data/ and logs/ before starting the cluster.
 package main
@@ -72,7 +73,7 @@ var (
 
 var scenarios = map[string]bool{
 	"none": true, "worker-pause": true, "leader-pause": true, "poison": true,
-	"worker-kill": true, "leader-kills": true,
+	"worker-kill": true, "leader-kills": true, "follower-kill": true,
 }
 
 // size is how big a scenario's run is, unless a flag says otherwise.
@@ -140,7 +141,7 @@ func parseFlags(args []string) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("chaos", flag.ContinueOnError)
 	fs.StringVar(&o.root, "root", ".", "repository root (holds start-system.sh)")
-	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison | worker-kill | leader-kills")
+	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison | worker-kill | leader-kills | follower-kill")
 	// These five default to the scenario's own size, so they show no default here.
 	fs.IntVar(&o.jobs, "jobs", 0, "jobs to submit (default: the scenario's)")
 	fs.IntVar(&o.workers, "workers", 0, "workers to start (default: the scenario's)")
@@ -209,11 +210,12 @@ type harness struct {
 
 	outages []outage // every loss of leader or quorum the harness caused, for check 5
 
-	wp *workerPause // set by the worker-pause scenario
-	lp *leaderPause // set by the leader-pause scenario
-	pr *poisonRun   // set by the poison scenario
-	wk *workerKill  // set by the worker-kill scenario
-	lk *leaderKills // set by the leader-kills scenario
+	wp *workerPause  // set by the worker-pause scenario
+	lp *leaderPause  // set by the leader-pause scenario
+	pr *poisonRun    // set by the poison scenario
+	wk *workerKill   // set by the worker-kill scenario
+	lk *leaderKills  // set by the leader-kills scenario
+	fk *followerKill // set by the follower-kill scenario
 }
 
 func (h *harness) logf(format string, args ...any) {
@@ -304,6 +306,10 @@ func (h *harness) execute(ctx context.Context) error {
 		}
 	case "leader-kills":
 		if err := h.runLeaderKills(ctx); err != nil {
+			return err
+		}
+	case "follower-kill":
+		if err := h.runFollowerKill(ctx); err != nil {
 			return err
 		}
 	}
