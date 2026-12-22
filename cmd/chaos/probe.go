@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -40,8 +41,11 @@ type submitter interface {
 // direct submits to the node it is told to, once. internal/client would follow
 // redirects and retry, and then an acknowledgment could come from another node,
 // and deduplicated=true from the client's own earlier try.
+//
+// It may be used from several goroutines at once.
 type direct struct {
 	addrs map[string]string // node -> gRPC address
+	mu    sync.Mutex        // guards conns
 	conns map[string]*grpc.ClientConn
 }
 
@@ -54,6 +58,8 @@ func newDirect() *direct {
 }
 
 func (d *direct) conn(node string) (*grpc.ClientConn, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if c := d.conns[node]; c != nil {
 		return c, nil
 	}
@@ -108,6 +114,8 @@ func (d *direct) submit(ctx context.Context, node, key string, payload []byte) a
 }
 
 func (d *direct) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	var errs []error
 	for _, c := range d.conns {
 		errs = append(errs, c.Close())

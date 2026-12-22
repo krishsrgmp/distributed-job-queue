@@ -34,6 +34,7 @@ Rules for the whole phase:
 | The worker logs "completed successfully" before it reports to the coordinator. | That line is not an outcome. Only the coordinator's answer is. |
 | The leader's log replication to a dead peer backs off to 10.24 s, uncapped by the heartbeat. | Catch-up after a 20 s outage can take 10 s or more. That is normal; the limit is 30 s. |
 | gRPC reconnects back off 1 s, 1.6 s, 2.6 s and so on. | After 30 s down, a worker may not retry a restarted node for over 10 s. The harness's direct submits cap this backoff at 50 ms, and `proveCaughtUp` uses a new client each time, so neither inherits it. |
+| A Raft follower checks for its leader on a random 1-2 s timer, and refuses to back a candidate until its own check has failed. | A new leader needs both survivors to have noticed, which takes up to about 3 s. This decides the failover time. |
 | Workers stop heartbeating before they call `CompleteJob`, which gives up after 12 tries (17 s of backoff). | A finished job can be rescued while its worker is alive and still reporting. |
 | A killed worker leaves an execution record only if its work had finished. | "Dispatched more than once" and "work finished more than once" are different counts. Report both. |
 | Coordinator and worker log lines have 1 s resolution. | Order events by log line position where possible. Time matches allow 2 s. |
@@ -316,16 +317,45 @@ the outage ended, so no late report occurred. No poll was lost.
 - Let the initial batch finish, so the 20 trials (`--trials`) run on a quiet cluster.
 - Per trial:
   1. Open fresh connections to both followers and wait until they are ready.
-  2. Kill the leader. The clock starts just before the syscall.
-  3. Probe each survivor directly every 25 ms, resubmitting job 1's key and payload. The first
-     success stops the clock. It must return job 1's id with `deduplicated=true`.
-  4. Restart the old node, `proveCaughtUp` on all three, then wait a random 1-5 s (seeded).
+  2. Start probing each survivor directly every 25 ms, resubmitting job 1's key and payload. Each has
+     a loop of its own, so a slow answer from one cannot delay the other.
+  3. Kill the leader. The clock starts just before the syscall, and the first success stops it. It
+     must return job 1's id with `deduplicated=true`, for a probe sent after the kill.
+  4. Restart the old node, `proveCaughtUp` on all three, then wait a random 1-5 s (seeded) before the
+     next trial.
+- The probes start before the kill, not after it, so the time the harness takes to confirm the death
+  cannot hide the first write.
 - A deduplicated submit still goes through `raft.Apply`, so it proves a commit without adding a
   job. The catch-up markers do add one job per trial, outside the timed window.
-- **Report:** every trial (old leader, new leader, time), then min, median and max. No trial is
-  dropped. No write within 60 s fails the run.
-- **What it measures:** a killed leader on one machine, light load, default Raft timeouts, about
-  25 ms resolution. Not a network partition, and not how long a worker takes to notice.
+- A catch-up marker can still be running at the next kill. The report counts the jobs in flight.
+- **Report:** every trial (when, old leader, new leader, time), then min, median and max. No trial is
+  dropped or repeated. No write within 60 s, or a wrong answer to a probe, stops the trials and fails
+  the run, and that trial stays in the table. Each trial also shows when the new leader's last refused
+  probe was sent, which bounds how much the time overstates, and how often a survivor stood for
+  election. The kill's wall-clock time allows a check against the coordinators' own logs.
+- **What it measures:** a killed leader on one machine, light load, default Raft timeouts. The time
+  includes the wait for the next probe, up to 25 ms, and that probe's own commit. Not a network
+  partition, and not how long a worker takes to notice.
+- **Pass:** checks 1-5, and one unnumbered line: every trial ran, ended in a committed write, and was
+  followed by proof that all three nodes caught up.
+
+**Tests** (`cmd/chaos/failover_time_test.go`): the trials against real child processes with a stand-in
+election, whose own clock the measured times must match; a survivor that takes 20 s to answer delaying
+nothing; a slow trial kept; no write, a wrong id, no deduplication, a write from before the kill, and
+no catch-up, each stopping the trials; an interrupt; first jobs that never finish; the probe cadence;
+the summary; the flags.
+
+**What the Stage 5 runs showed.** Over 20 trials: min 1.312 s, median 2.016 s, max 2.781 s. A 3-trial
+run before it gave 1.791, 2.544 and 2.320 s. All checks passed and no job was rescued.
+
+- The 20 trials were compared with the coordinators' Raft logs, which have 1 ms timestamps. Each shows
+  one election won, by the node that took the write, 18-39 ms before the acknowledgment. The last
+  refused probe was sent 34-48 ms before it.
+- The time is set by the second survivor to notice. The first asked for votes 1.04-2.10 s after the
+  kill and was refused every time. The second noticed at 1.25-2.71 s, and the write followed within
+  80 ms.
+- The maximum is the slowest of 20, not a limit. Two survivors standing at once could split the vote
+  and add another 1-2 s timeout. That did not happen here.
 
 ### Stage 6: long leader pause
 
@@ -374,7 +404,7 @@ before it starts.
 | 2 | `cmd/chaos/leader_kills.go`, `main.go`, `checks.go`, `worker_kill.go` | `leader-kills` |
 | 3 | `cmd/chaos/follower_kill.go`, `main.go`, `checks.go` | `follower-kill` |
 | 4 | `cmd/chaos/quorum_loss.go`, `probe.go` (direct submits), `main.go`, `checks.go`, `leader_kills.go` | `quorum-loss` |
-| 5 | `cmd/chaos/failover_time.go` | `failover-time --trials 3`, then 20 |
+| 5 | `cmd/chaos/failover_time.go`, `probe.go`, `main.go`, `checks.go` | `failover-time --trials 3`, then 20 |
 | 6 | `cmd/chaos/leader_pause.go` | `leader-pause` with and without the hold |
 | 7 | `docs/CHAOS_RESULTS.md`, `FINDINGS.md`, `README.md` | the recorded runs |
 

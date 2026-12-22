@@ -32,6 +32,7 @@
 //	go run ./cmd/chaos --scenario leader-kills
 //	go run ./cmd/chaos --scenario follower-kill
 //	go run ./cmd/chaos --scenario quorum-loss
+//	go run ./cmd/chaos --scenario failover-time
 //
 // Each run wipes data/ and logs/ before starting the cluster.
 package main
@@ -75,7 +76,7 @@ var (
 var scenarios = map[string]bool{
 	"none": true, "worker-pause": true, "leader-pause": true, "poison": true,
 	"worker-kill": true, "leader-kills": true, "follower-kill": true,
-	"quorum-loss": true,
+	"quorum-loss": true, "failover-time": true,
 }
 
 // size is how big a scenario's run is, unless a flag says otherwise.
@@ -134,16 +135,16 @@ type options struct {
 	catchUp     time.Duration
 	keep        bool
 
-	// worker-kill only.
-	killEvery time.Duration
-	seed      int64
+	killEvery time.Duration // worker-kill only
+	trials    int           // failover-time only
+	seed      int64         // worker-kill and failover-time
 }
 
 func parseFlags(args []string) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("chaos", flag.ContinueOnError)
 	fs.StringVar(&o.root, "root", ".", "repository root (holds start-system.sh)")
-	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison | worker-kill | leader-kills | follower-kill | quorum-loss")
+	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison | worker-kill | leader-kills | follower-kill | quorum-loss | failover-time")
 	// These five default to the scenario's own size, so they show no default here.
 	fs.IntVar(&o.jobs, "jobs", 0, "jobs to submit (default: the scenario's)")
 	fs.IntVar(&o.workers, "workers", 0, "workers to start (default: the scenario's)")
@@ -158,7 +159,8 @@ func parseFlags(args []string) (options, error) {
 	fs.DurationVar(&o.catchUp, "catch-up", 30*time.Second,
 		"how long to wait for every live node's database to match")
 	fs.DurationVar(&o.killEvery, "kill-every", 10*time.Second, "worker-kill: average time between kills")
-	fs.Int64Var(&o.seed, "seed", 0, "worker-kill: fixes when each kill falls and which slot it hits (default: from the clock)")
+	fs.Int64Var(&o.seed, "seed", 0, "worker-kill: fixes when each kill falls and which slot it hits; failover-time: fixes the waits between trials (default: from the clock)")
+	fs.IntVar(&o.trials, "trials", 20, "failover-time: how many times to kill the leader")
 	fs.BoolVar(&o.keep, "keep", false, "leave the cluster running afterwards (stopped processes are still resumed)")
 	if err := fs.Parse(args); err != nil {
 		return o, err
@@ -174,6 +176,9 @@ func parseFlags(args []string) (options, error) {
 	}
 	if o.killEvery <= 0 {
 		return o, errors.New("need --kill-every > 0")
+	}
+	if o.trials < 1 {
+		return o, errors.New("need --trials >= 1")
 	}
 	if !given["seed"] {
 		o.seed = time.Now().UnixMilli()
@@ -204,6 +209,8 @@ type harness struct {
 	workerIDs map[*proc]string // worker proc -> id printed in its log prefix
 
 	submitted     []string // job ids, in submission order
+	firstKey      string   // job 1's idempotency key and payload
+	firstPayload  []byte
 	submittedAt   time.Time
 	terminalOK    bool
 	terminalAfter time.Duration
@@ -219,6 +226,7 @@ type harness struct {
 	lk *leaderKills  // set by the leader-kills scenario
 	fk *followerKill // set by the follower-kill scenario
 	ql *quorumLoss   // set by the quorum-loss scenario
+	ft *failoverTime // set by the failover-time scenario
 }
 
 func (h *harness) logf(format string, args ...any) {
@@ -317,6 +325,10 @@ func (h *harness) execute(ctx context.Context) error {
 		}
 	case "quorum-loss":
 		if err := h.runQuorumLoss(ctx); err != nil {
+			return err
+		}
+	case "failover-time":
+		if err := h.runFailoverTime(ctx); err != nil {
 			return err
 		}
 	}
@@ -418,8 +430,6 @@ func (h *harness) submit(ctx context.Context) error {
 	}
 	defer c.Close()
 
-	var firstKey string
-	var firstPayload []byte
 	for i := 1; i <= h.opt.jobs; i++ {
 		// One key per logical job, made before the client's retry loop.
 		key := uuid.NewString()
@@ -431,13 +441,13 @@ func (h *harness) submit(ctx context.Context) error {
 			return fmt.Errorf("submit job %d: %w", i, err)
 		}
 		if i == 1 {
-			firstKey, firstPayload = key, payload
+			h.firstKey, h.firstPayload = key, payload
 		}
 		h.submitted = append(h.submitted, id)
 	}
 	h.submittedAt = time.Now()
 	h.logf("submitted %d jobs", len(h.submitted))
-	return h.probeDedup(ctx, c, firstKey, firstPayload)
+	return h.probeDedup(ctx, c, h.firstKey, h.firstPayload)
 }
 
 // probeDedup resubmits the first job with its own key, which must return that
