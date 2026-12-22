@@ -390,7 +390,8 @@ pass line, with requeues before the pause and after a later election not counted
   down, nothing proposed.
 - With it, the old leader was stopped 16.9 s. Its lease had expired, but its watchdog acted first and
   proposed a requeue. The proposal was refused inside that node and never written: no node logged a
-  cleared log suffix. So a written entry being discarded has not been seen live.
+  cleared log suffix. A written entry being discarded was first seen in the Stage 7 rehearsal, where
+  the old leader's entry at index 18 was cleared from its log. No recorded run showed it.
 - The three jobs it tried to requeue had finished under the new leader about 7 s earlier, and a
   committed requeue skips a job that is not RUNNING. The refusal itself is the evidence here. The pass
   line and check 5 would not have caught that requeue committing.
@@ -406,6 +407,12 @@ pass line, with requeues before the pause and after a later election not counted
   result. This holds as long as the measuring code does not change: `failover_time.go`, `probe.go`,
   and the kill in `spawn.go` and `procs.go`. If it does, the scenario is run again and both runs are
   reported.
+- **The recorded `leader-pause` runs use longer jobs:** `--leader-hold 15s --work-min 25s --work-max 30s
+  --jobs 9`. In Stage 6's run the jobs had finished before the old leader woke, so a requeue that
+  wrongly committed would have changed nothing. At 25-30 s of work, the jobs in flight at the pause
+  are still RUNNING when it wakes about 17 s later. A requeue that committed would then be a rescue
+  with no cause, and fail check 5. One rehearsal with these flags comes first, and is reported as a
+  rehearsal, not as a recorded run.
 - **Three more `worker-kill` runs with `--kill-every 5s`,** besides the three at 10 s. Their purpose
   is to exercise the rescue cap and the "capped by the harness" path live, not to confirm the 48%
   estimate. The pass rules are the same, and they get their own rows in the results. If no run caps

@@ -71,6 +71,8 @@ What remains:
   rescue.** This is why the worker-pause and poison pauses last about 45 s.
 - **No mixed-version clusters.** The fencing fields are new proto fields that
   an older binary would ignore, so an upgrade stops the whole cluster first.
+- **A worker can run out of tries to report a finished job** when leaders die
+  in quick succession. See Phase 3 below. Not fixed yet.
 
 ## Phase 1: reproducing the fencing gap (before)
 
@@ -252,3 +254,48 @@ and the same key with a different payload was refused with ALREADY_EXISTS. A
   logged about the failover was one heartbeat redirect to the new leader. No
   worker lost a lease, and no heartbeat was turned away while the new leader
   caught up with the log.
+
+## Phase 3: kills, restarts and quorum loss
+
+The harness now also kills and restarts processes, and has a fifth check: every
+rescue must match exactly one fault the harness caused. All 19 recorded runs,
+made on 2026-12-21, passed every check. The runs, their numbers and their limits
+are in [docs/CHAOS_RESULTS.md](docs/CHAOS_RESULTS.md).
+
+### The client's retry limit counts tries, not time (not fixed yet)
+
+**What happens.** A worker finishes a job, but gives up on reporting it while the
+cluster is still recovering. If the report never committed, the job is rescued
+and its work is done again.
+
+**Cause.** `internal/client` allows 12 tries per call. The worker gives
+`CompleteJob` 30 s, but the tries can run out long before that. Every answer
+uses one up, including a redirect. After a leader dies, a node that has not
+noticed yet still redirects to it, so one round of "redirected to node1, node1
+refuses the connection" costs two tries, and only the second one waits.
+
+**Evidence.** It happened to one worker in each of the three recorded
+`leader-kills` runs, where the five kills all fell within 10 s:
+
+| Run | Job | Tries that got a redirect | Tries that failed or found no leader | Gave up after | Result |
+|---|---|---|---|---|---|
+| 1 | `93ef0ae3` | 4 | 8 | 12 s | Rescued, ran twice, effect applied once |
+| 2 | `e3c094f2` | 5 | 7 | 10 s | `COMPLETED`, no rescue |
+| 3 | `b3f37ad2` | 5 | 7 | 11 s | Rescued, ran twice, effect applied once |
+
+- In runs 1 and 2 the 12th try was a redirect to the live leader, with no try
+  left to use it.
+- In run 2 the 4th try had committed, but the leader was killed before it could
+  answer. The job was `COMPLETED`, and the worker never found out.
+- The times come from log lines with 1 s resolution.
+
+**Effect.** No job was lost and no effect was applied twice. The cost is a rescue
+and a repeat of the work. A rescue also counts toward the limit of three, so in
+principle this could help push a healthy job over it. That was not seen.
+
+**Possible fix.** Limit the call by time only, or stop counting redirects as
+tries.
+
+In `quorum-loss` the same limit is reached after about 17 s, and all four jobs in
+flight were rescued in each run. That outage lasts about as long as the 30 s
+limit, so limiting by time only might not be enough there.

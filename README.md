@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/krishsrgmp/distributed-job-queue/actions/workflows/ci.yml/badge.svg)](https://github.com/krishsrgmp/distributed-job-queue/actions/workflows/ci.yml)
 
-A job queue written in Go. Clients submit jobs to a coordinator over gRPC, and workers poll for jobs, run them, and report back. Failed jobs retry with exponential backoff, and jobs whose worker goes silent are reclaimed by a heartbeat watchdog. The coordinator runs as a 3-node [hashicorp/raft](https://github.com/hashicorp/raft) cluster, so the queue keeps dispatching when one node dies. Each node mirrors the replicated state into its own SQLite database. In a 500-job test where the leader was killed mid-run, all 500 jobs finished and the three databases were byte-identical. A chaos harness pauses workers and leaders to check that a reclaimed worker's late report is rejected, a job's effect is applied once even when its work runs twice, and a job that kills every worker ends instead of looping.
+A job queue written in Go. Clients submit jobs to a coordinator over gRPC, and workers poll for jobs, run them, and report back. Failed jobs retry with exponential backoff, and jobs whose worker goes silent are reclaimed by a heartbeat watchdog. The coordinator runs as a 3-node [hashicorp/raft](https://github.com/hashicorp/raft) cluster, so the queue keeps dispatching when one node dies. Each node mirrors the replicated state into its own SQLite database. In a 500-job test where the leader was killed mid-run, all 500 jobs finished and the three databases were byte-identical. A chaos harness pauses, kills and restarts workers and coordinators to check that a reclaimed worker's late report is rejected, a job's effect is applied once even when its work runs twice, a job that kills every worker ends instead of looping, and the cluster refuses writes without a quorum and recovers afterwards.
 
 ## Architecture
 
@@ -48,7 +48,7 @@ flowchart LR
 | `internal/effects/` | Per-execution records and the shared first-write-wins effect store |
 | `internal/store/` | SQLite persistence |
 | `cmd/loadtest/` | Submits jobs and watches all three databases |
-| `cmd/chaos/` | Chaos harness: starts a cluster, injects a fault, checks invariants |
+| `cmd/chaos/` | Chaos harness: starts a cluster, injects faults, checks invariants |
 | `proto/` | gRPC and Raft command definitions |
 
 ## How to run it
@@ -90,24 +90,38 @@ It kills only the PIDs recorded in `.pids`, and only if each is still running on
 With no cluster running (the harness starts its own, and wipes `data/` and `logs/` first):
 
 ```bash
-go run ./cmd/chaos --scenario worker-pause
+go run ./cmd/chaos --scenario worker-kill
 ```
 
-```bash
-go run ./cmd/chaos --scenario leader-pause
-```
+`--scenario` takes any name below. The harness kills and pauses only processes it started, by exact PID.
 
-```bash
-go run ./cmd/chaos --scenario poison
-```
+Each run makes five checks:
 
-Each run checks four invariants: every job ends `COMPLETED` or `PERMANENTLY_FAILED`; at most one completion is accepted per job, and only from its final attempt; every completed job has exactly one applied effect; and all live nodes' databases match.
+1. Every job ends `COMPLETED` or `PERMANENTLY_FAILED`.
+2. At most one completion is accepted per job, and only from its final attempt.
+3. Every completed job has exactly one applied effect.
+4. All three nodes are live at the end, and their databases hold identical rows.
+5. Every rescue (a job taken back because its heartbeats stopped) matches exactly one fault the harness caused.
+
+A run also fails if a process died without the harness killing it, and most scenarios add checks of their own.
+
+**Pausing processes:**
 
 - **Worker-pause** stops a worker mid-job until its job is reclaimed and handed to another worker, then resumes it. The job's work runs twice, the late worker's report is rejected, and the effect is applied once.
-- **Leader-pause** stops the leader until another node is elected. It is a control.
+- **Leader-pause** stops the leader until another node is elected. It is a control. `--leader-hold 15s` keeps it stopped for longer, so that it wakes up believing it still leads and that every job is abandoned.
 - **Poison** stops every worker that receives one chosen job, so the job is reclaimed three times and ends `PERMANENTLY_FAILED`. The held workers then finish it late, which shows a failed job's effect can still have been applied.
 
-Results, before and after the fixes, are in [FINDINGS.md](FINDINGS.md).
+**Killing and restarting processes:**
+
+- **Worker-kill** kills a random worker every 10 s on average and starts a replacement. `--kill-every` sets the interval, and `--seed` repeats the same kill times and slots.
+- **Leader-kills** kills the leader five times, restarting it and proving that all nodes caught up before the next kill.
+- **Follower-kill** kills a follower that has taken a snapshot, and restarts it 20 s later from that snapshot.
+- **Quorum-loss** kills both followers for 30 s. The remaining node must acknowledge no write, and writes must resume when one follower returns.
+- **Failover-time** kills the leader 20 times (`--trials`) and measures the time to the next acknowledged write.
+
+`--jobs`, `--workers`, `--work-min`, `--work-max` and `--deadline` override a scenario's defaults. `go run ./cmd/chaos --help` lists every flag. The worker-kill and follower-kill scenarios take about 5 minutes each.
+
+Results are in [docs/CHAOS_RESULTS.md](docs/CHAOS_RESULTS.md) for the kill scenarios and the held leader-pause, and in [FINDINGS.md](FINDINGS.md) for the rest, before and after the fixes.
 
 ## Results and bugs found
 
@@ -128,6 +142,20 @@ The chaos harness, before and after fencing and idempotent effects (20 jobs, 3 w
 | Worker-pause | 0 of 5 runs pass: the stale worker is credited and the effect is applied twice | 5 of 5 pass: the job runs twice, the effect is applied once, and the worker on the current attempt is credited |
 | Leader-pause | 3 of 3 pass | 3 of 3 pass |
 | Poison | (no rescue limit) | 3 of 3 pass: the job ends `PERMANENTLY_FAILED` after 3 rescues |
+
+The kill scenarios and the held leader-pause, on one machine with simulated work. All 19 recorded runs passed every check:
+
+| Scenario | Runs | In these runs |
+|---|---|---|
+| Worker-kill, every 10 s | 3 | 72 workers killed, 69 rescues, 1,500 of 1,500 jobs completed |
+| Worker-kill, every 5 s | 3 | 165 workers killed, 1,499 of 1,500 jobs completed. The other lost its worker to a kill three times and hit the rescue limit |
+| Leader-kills | 3 | 15 leaders killed, every job completed |
+| Follower-kill | 3 | The follower restored 600 jobs from its snapshot and caught up within 1.1 s of restarting |
+| Quorum-loss | 3 | No write acknowledged during the 30 s outage. Writes resumed 0.8-1.1 s after one follower restarted |
+| Leader-pause, `--leader-hold 15s` | 3 | In two runs the old leader woke and tried to requeue jobs, and was refused. In the third it did not try |
+| Failover-time | 1 (20 trials) | Min 1.312 s, median 2.016 s, max 2.781 s from the kill to the next acknowledged write |
+
+Every completed job had exactly one applied effect, including those whose work ran twice. The full tables, and what these runs do not show, are in [docs/CHAOS_RESULTS.md](docs/CHAOS_RESULTS.md).
 
 Bugs found and fixed along the way:
 
@@ -183,10 +211,11 @@ The full reasoning is in [docs/HA_PLAN.md](docs/HA_PLAN.md).
 - **Local demo scale.** The topology is a fixed 3 nodes on localhost, gRPC is plaintext with no authentication, and the queue never evicts finished jobs from memory.
 - **No rolling upgrades.** New proto fields that an older binary would ignore carry the fencing data, so an upgrade stops the whole cluster first.
 - **Requeued jobs go to the back of the queue, with no backoff after a rescue.**
-- **The worker's `main` package has no tests, and the coordinator's has only one.** The queue, FSM, store, cluster, client and effects packages are tested, and failover and fencing are verified by live runs of the chaos harness.
+- **The worker's `main` package has no tests, and the coordinator's has only two.** The queue, FSM, store, cluster, client and effects packages are tested, and failover and fencing are verified by live runs of the chaos harness.
+- **A worker can run out of tries to report a finished job.** The client allows 12 tries per call, and redirects to a leader that has just died use them up. When leaders die in quick succession, a worker can give up after 10-12 s. If the report never committed, the job is rescued and its work runs again; its effect is still applied once. Not fixed yet; see [FINDINGS.md](FINDINGS.md#phase-3-kills-restarts-and-quorum-loss).
 - **`stop-system.sh` uses `kill -9`,** so it is a hard stop, not a graceful shutdown.
 
 ## What's next
 
-- More chaos scenarios: random worker kills, repeated leader kills, quorum loss, and failover timing over many trials.
+- A fix for the client's retry limit, described under limitations.
 - A worker sweep, plus runs with near-zero job time, to find the coordinator's own throughput ceiling, and Docker Compose packaging.
