@@ -33,7 +33,7 @@ Rules for the whole phase:
 | Every new leader resets the heartbeat of every RUNNING job. | An orphaned job's 10 s deadline restarts at each election, so rescue times are measured from the latest one. |
 | The worker logs "completed successfully" before it reports to the coordinator. | That line is not an outcome. Only the coordinator's answer is. |
 | The leader's log replication to a dead peer backs off to 10.24 s, uncapped by the heartbeat. | Catch-up after a 20 s outage can take 10 s or more. That is normal; the limit is 30 s. |
-| gRPC reconnects back off 1 s, 1.6 s, 2.6 s and so on. | After 30 s down, a worker may not retry a restarted node for over 10 s. Harness probes use fresh connections so they don't inherit this. |
+| gRPC reconnects back off 1 s, 1.6 s, 2.6 s and so on. | After 30 s down, a worker may not retry a restarted node for over 10 s. The harness's direct submits cap this backoff at 50 ms, and `proveCaughtUp` uses a new client each time, so neither inherits it. |
 | Workers stop heartbeating before they call `CompleteJob`, which gives up after 12 tries (17 s of backoff). | A finished job can be rescued while its worker is alive and still reporting. |
 | A killed worker leaves an execution record only if its work had finished. | "Dispatched more than once" and "work finished more than once" are different counts. Report both. |
 | Coordinator and worker log lines have 1 s resolution. | Order events by log line position where possible. Time matches allow 2 s. |
@@ -215,10 +215,10 @@ all nodes back before each proof); a node that does not catch up; an interrupt; 
 the scenario's own pass line; the report's rescues.
 
 **What the Stage 2 run did not show.** All five kills passed, but no job was rescued, so the two
-outage causes in check 5 are still covered only by unit tests. A lost poll needs the kill to land
+outage causes in check 5 were still covered only by unit tests. A lost poll needs the kill to land
 between a dispatch committing and its reply. A lost report needs all 12 of a worker's tries to
-fail: one succeeded on its 12th. Stage 4's 30 s outage should force lost reports. Nothing planned
-forces a lost poll.
+fail: one succeeded on its 12th. Stage 4's 30 s outage forces lost reports, and its first run had
+four. Nothing planned forces a lost poll.
 
 ### Stage 3: `follower-kill`
 
@@ -254,14 +254,17 @@ Raft's DEBUG line and the dead process's "restored" line both ignored.
 
 F1 and F2 are the followers; S is the leader that survives.
 
-1. **Kill F1 and F2** back to back and confirm both are gone.
+1. **Kill F1 and F2** back to back, once a worker holds a job, and confirm both are gone. The outage
+   check 5 uses starts just before the second kill, since the first leaves a quorum. The connection
+   to S is opened before the kills, so the stray submit loses none of S's 500 ms lease to dialing.
 2. **Stray submit, best effort.** At once, send S one submit with its own key, directly. It can't
    commit, so S should answer "not leader" when its lease runs out.
-3. **Baseline.** After S logs "lost leadership", wait 1 s so entries already committed finish
+3. **Baseline.** After S logs "lost leadership" (limit 10 s), wait 1 s so entries already committed finish
    applying, then record S's rows and each worker log's length.
 4. **Outage, 30 s from the second kill.** Send S a submit with a new key every 2 s. Compare S's
    rows with the baseline every second.
-5. **Restart F1.** Probe both nodes until a write is acknowledged, and report how long it took. The
+5. **Restart F1.** Probe both nodes until a write is acknowledged (limit 60 s), and report how long it
+   took, to within a 0.1 s poll. It is not the failover time, which Stage 5 measures. The
    probe uses one new key of its own, never the stray's, which would spoil step 6.
 6. **Resubmit every outage key and the stray's,** with single direct calls, so a client retry can't
    be mistaken for deduplication. If a call errors, repeat it until one succeeds. Then submit each
@@ -288,6 +291,25 @@ then commits the entry.
 - **Expected:** `CompleteJob` gives up at about 17 s, so jobs that finished in the outage are
   rescued and rerun, with one applied effect each. A completion caught in S's log may instead
   commit on recovery, leaving a COMPLETED job with no logged ack. Check 2 already notes that.
+- The scenario's pass rules are six unnumbered lines after the checks. As in Stage 2, if the cluster
+  does not do its part the scenario stops and the checks still run. Lines for parts it never reached
+  are left out, and the first line fails with the reason.
+- **Late reports.** Check 5 goes by when a worker started reporting. One that starts more than 2 s
+  after the outage has ended, and still fails, matches no cause. It is unlikely here: work takes at
+  most 3 s, so a job held when the quorum went starts reporting early in the outage, and is given up
+  about 10 s before F1 restarts.
+
+**Tests** (`cmd/chaos/quorum_loss_test.go`, `probe_test.go`): the scenario against real child processes
+with a stand-in for the cluster's answers (who is killed and when, the outage's start and end, which
+node each submit goes to, every job counted once); the stray landed, missed and unknown; each way the
+cluster can misbehave failing the right lines and no others; no step-down; an interrupt; both outage
+causes in check 5. Direct submits against a real gRPC server: one call each, no redirect followed, and
+a node that comes back reached within 1 s.
+
+**What the Stage 4 run showed.** All checks passed. The stray landed. None of the 15 submits sent
+during the outage was acknowledged, and writes resumed 0.8 s after F1 restarted. All four jobs in
+flight were rescued as lost reports, ran twice and applied once. Their workers gave up 11-12 s before
+the outage ended, so no late report occurred. No poll was lost.
 
 ### Stage 5: `failover-time`
 
@@ -351,7 +373,7 @@ before it starts.
 | 1 | `cmd/chaos/worker_kill.go`, `main.go`, `checks.go`, `rescues.go` | `worker-kill`; first a short one with `--jobs 60` |
 | 2 | `cmd/chaos/leader_kills.go`, `main.go`, `checks.go`, `worker_kill.go` | `leader-kills` |
 | 3 | `cmd/chaos/follower_kill.go`, `main.go`, `checks.go` | `follower-kill` |
-| 4 | `cmd/chaos/quorum_loss.go`, `probe.go` (direct submits) | `quorum-loss` |
+| 4 | `cmd/chaos/quorum_loss.go`, `probe.go` (direct submits), `main.go`, `checks.go`, `leader_kills.go` | `quorum-loss` |
 | 5 | `cmd/chaos/failover_time.go` | `failover-time --trials 3`, then 20 |
 | 6 | `cmd/chaos/leader_pause.go` | `leader-pause` with and without the hold |
 | 7 | `docs/CHAOS_RESULTS.md`, `FINDINGS.md`, `README.md` | the recorded runs |

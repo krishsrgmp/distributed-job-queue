@@ -31,6 +31,7 @@
 //	go run ./cmd/chaos --scenario worker-kill
 //	go run ./cmd/chaos --scenario leader-kills
 //	go run ./cmd/chaos --scenario follower-kill
+//	go run ./cmd/chaos --scenario quorum-loss
 //
 // Each run wipes data/ and logs/ before starting the cluster.
 package main
@@ -74,6 +75,7 @@ var (
 var scenarios = map[string]bool{
 	"none": true, "worker-pause": true, "leader-pause": true, "poison": true,
 	"worker-kill": true, "leader-kills": true, "follower-kill": true,
+	"quorum-loss": true,
 }
 
 // size is how big a scenario's run is, unless a flag says otherwise.
@@ -141,7 +143,7 @@ func parseFlags(args []string) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("chaos", flag.ContinueOnError)
 	fs.StringVar(&o.root, "root", ".", "repository root (holds start-system.sh)")
-	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison | worker-kill | leader-kills | follower-kill")
+	fs.StringVar(&o.scenario, "scenario", "none", "fault to inject: none | worker-pause | leader-pause | poison | worker-kill | leader-kills | follower-kill | quorum-loss")
 	// These five default to the scenario's own size, so they show no default here.
 	fs.IntVar(&o.jobs, "jobs", 0, "jobs to submit (default: the scenario's)")
 	fs.IntVar(&o.workers, "workers", 0, "workers to start (default: the scenario's)")
@@ -216,6 +218,7 @@ type harness struct {
 	wk *workerKill   // set by the worker-kill scenario
 	lk *leaderKills  // set by the leader-kills scenario
 	fk *followerKill // set by the follower-kill scenario
+	ql *quorumLoss   // set by the quorum-loss scenario
 }
 
 func (h *harness) logf(format string, args ...any) {
@@ -310,6 +313,10 @@ func (h *harness) execute(ctx context.Context) error {
 		}
 	case "follower-kill":
 		if err := h.runFollowerKill(ctx); err != nil {
+			return err
+		}
+	case "quorum-loss":
+		if err := h.runQuorumLoss(ctx); err != nil {
 			return err
 		}
 	}

@@ -164,6 +164,17 @@ func (h *harness) leaderKillsReport(st *state) []string {
 		addf("    %s restarted, all nodes caught up %.1fs later", r.old.node, r.caughtUpAt.Sub(r.restartedAt).Seconds())
 	}
 
+	for _, l := range h.rescueReport(st) {
+		addf("%s", l)
+	}
+	return out
+}
+
+// rescueReport lists the run's rescues, naming each that happened with no worker
+// dead, and counts the jobs that ran again. Check 5 gives the verdict on them.
+func (h *harness) rescueReport(st *state) []string {
+	var out []string
+	addf := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
 	ev := h.rescueEvidence()
 	rescues := ev.explain(ev.rescuedIn(st.ref))
 	addf("%s", tallyRescues(rescues))

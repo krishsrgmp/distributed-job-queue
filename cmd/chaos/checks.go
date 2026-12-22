@@ -100,6 +100,7 @@ func (h *harness) check() []result {
 	h.reportWorkerKill(st)
 	h.reportLeaderKills(st)
 	h.reportFollowerKill()
+	h.reportQuorumLoss(st)
 	h.printJobTable(st)
 	results := []result{
 		h.checkTerminal(st),
@@ -114,6 +115,9 @@ func (h *harness) check() []result {
 	}
 	if h.fk != nil {
 		results = append(results, h.checkFollowerKill()...)
+	}
+	if h.ql != nil {
+		results = append(results, h.checkQuorumLoss(st)...)
 	}
 	return results
 }
