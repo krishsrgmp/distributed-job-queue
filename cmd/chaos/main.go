@@ -27,6 +27,7 @@
 //	go run ./cmd/chaos --scenario none
 //	go run ./cmd/chaos --scenario worker-pause
 //	go run ./cmd/chaos --scenario leader-pause
+//	go run ./cmd/chaos --scenario leader-pause --leader-hold 15s
 //	go run ./cmd/chaos --scenario poison
 //	go run ./cmd/chaos --scenario worker-kill
 //	go run ./cmd/chaos --scenario leader-kills
@@ -137,7 +138,10 @@ type options struct {
 
 	killEvery time.Duration // worker-kill only
 	trials    int           // failover-time only
-	seed      int64         // worker-kill and failover-time
+	// leaderHold is leader-pause only: how long the old leader stays stopped once
+	// another node leads.
+	leaderHold time.Duration
+	seed       int64 // worker-kill and failover-time
 }
 
 func parseFlags(args []string) (options, error) {
@@ -161,6 +165,7 @@ func parseFlags(args []string) (options, error) {
 	fs.DurationVar(&o.killEvery, "kill-every", 10*time.Second, "worker-kill: average time between kills")
 	fs.Int64Var(&o.seed, "seed", 0, "worker-kill: fixes when each kill falls and which slot it hits; failover-time: fixes the waits between trials (default: from the clock)")
 	fs.IntVar(&o.trials, "trials", 20, "failover-time: how many times to kill the leader")
+	fs.DurationVar(&o.leaderHold, "leader-hold", 0, "leader-pause: how long to keep the old leader stopped after another node is elected")
 	fs.BoolVar(&o.keep, "keep", false, "leave the cluster running afterwards (stopped processes are still resumed)")
 	if err := fs.Parse(args); err != nil {
 		return o, err
@@ -179,6 +184,9 @@ func parseFlags(args []string) (options, error) {
 	}
 	if o.trials < 1 {
 		return o, errors.New("need --trials >= 1")
+	}
+	if o.leaderHold < 0 {
+		return o, errors.New("need --leader-hold >= 0")
 	}
 	if !given["seed"] {
 		o.seed = time.Now().UnixMilli()

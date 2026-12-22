@@ -364,19 +364,48 @@ run before it gave 1.791, 2.544 and 2.320 s. All checks passed and no job was re
 - **Which came first on waking (recorded, not judged):** log order would mislead, because the
   watchdog's warning prints only after its proposal is refused, which is after the step-down.
   - `could not requeue stale jobs` present: the watchdog acted while the node still thought it led.
-  - Absent: the node stepped down first.
+  - Absent: the node stepped down first. This says nothing if the leader was stopped for less than
+    the 10 s heartbeat timeout, as it is without the hold: no job can look stale by then. The report
+    says "not tested".
   - Also record what caused the step-down (lease or newer term), and any `clearing log suffix`
     line, which shows entries the old leader wrote being discarded.
 - **Pass:** checks 1-5, and no "requeued" or "PERMANENTLY_FAILED" line from the old leader after
   waking, unless it has since been elected again. Check 5 backs this up from replicated state: a
-  requeue that did commit would be a rescue with no cause.
+  requeue that did commit would be a rescue with no cause. The new rule is one unnumbered line after
+  the checks, and applies without the hold too.
+- "After waking" counts from the old leader's log length just before SIGCONT. Stopped, it cannot have
+  written anything in between.
+- The step-down's cause is read from the lines before its first "entering follower state". Raft's main
+  thread logs an expired lease or a vote request with a newer term just before it steps down. "Peer
+  has newer term" comes from another goroutine, so it counts only if neither of those is there.
+
+**Tests** (`cmd/chaos/leader_pause_test.go`): the scenario against real processes, stopped for the whole
+hold and resumed after it, with and without the flag; an interrupt during the hold, after which cleanup
+can still resume the leader; each cause of a step-down; the watchdog first, last and not tested; the
+pass line, with requeues before the pause and after a later election not counted; the flag.
+
+**What the Stage 6 runs showed.** All checks passed in both, and no job was rescued.
+
+- Without the hold, the control behaved as recorded before: stopped 2.5 s, lease expired, stepped
+  down, nothing proposed.
+- With it, the old leader was stopped 16.9 s. Its lease had expired, but its watchdog acted first and
+  proposed a requeue. The proposal was refused inside that node and never written: no node logged a
+  cleared log suffix. So a written entry being discarded has not been seen live.
+- The three jobs it tried to requeue had finished under the new leader about 7 s earlier, and a
+  committed requeue skips a job that is not RUNNING. The refusal itself is the evidence here. The pass
+  line and check 5 would not have caught that requeue committing.
 
 ---
 
 ## 4. Evidence and results (Stage 7)
 
 - Each scenario stage ends with one live run for review. The recorded runs are made at the end, on
-  unchanged code: scenarios 1-4 and 6 three times each, and `failover-time` once (20 trials).
+  unchanged code: scenarios 1-4 and 6 three times each.
+- **`failover-time` is already recorded:** the 20-trial run made in Stage 5, not a new one. It was the
+  first 20-trial run, and the trial count was fixed in advance, so nothing was chosen after seeing a
+  result. This holds as long as the measuring code does not change: `failover_time.go`, `probe.go`,
+  and the kill in `spawn.go` and `procs.go`. If it does, the scenario is run again and both runs are
+  reported.
 - **Three more `worker-kill` runs with `--kill-every 5s`,** besides the three at 10 s. Their purpose
   is to exercise the rescue cap and the "capped by the harness" path live, not to confirm the 48%
   estimate. The pass rules are the same, and they get their own rows in the results. If no run caps
@@ -405,7 +434,7 @@ before it starts.
 | 3 | `cmd/chaos/follower_kill.go`, `main.go`, `checks.go` | `follower-kill` |
 | 4 | `cmd/chaos/quorum_loss.go`, `probe.go` (direct submits), `main.go`, `checks.go`, `leader_kills.go` | `quorum-loss` |
 | 5 | `cmd/chaos/failover_time.go`, `probe.go`, `main.go`, `checks.go` | `failover-time --trials 3`, then 20 |
-| 6 | `cmd/chaos/leader_pause.go` | `leader-pause` with and without the hold |
+| 6 | `cmd/chaos/leader_pause.go`, `main.go`, `checks.go` | `leader-pause` with and without the hold |
 | 7 | `docs/CHAOS_RESULTS.md`, `FINDINGS.md`, `README.md` | the recorded runs |
 
 After every run, `stop-system.sh` must leave nothing behind: each PID that was in `.pids` is

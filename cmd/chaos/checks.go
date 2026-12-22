@@ -111,6 +111,9 @@ func (h *harness) check() []result {
 		h.checkRescues(st),
 		h.checkExits(),
 	}
+	if h.lp != nil {
+		results = append(results, h.checkLeaderPause())
+	}
 	if h.lk != nil {
 		results = append(results, h.checkLeaderKills())
 	}

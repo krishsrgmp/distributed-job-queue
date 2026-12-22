@@ -23,6 +23,7 @@ const (
 type leaderPause struct {
 	oldLeader  *proc
 	pauseLine  int // number of lines in the old leader's log at SIGSTOP
+	wakeLine   int // the same at SIGCONT; it cannot have written any in between
 	trigger    string
 	newLeader  *proc
 	elected    string // the new leader's "became leader" line
@@ -87,8 +88,13 @@ func countLines(path, sub string) int {
 }
 
 // runLeaderPause stops the leader as soon as jobs are in flight, waits for
-// another node to win the election, then resumes the old leader. Every exit
-// path leaves the leader resumed: here on success, through cleanup otherwise.
+// another node to win the election, then resumes the old leader, at once or
+// after --leader-hold. Every exit path leaves the leader resumed: here on
+// success, through cleanup otherwise.
+//
+// Resumed at once, the old leader finds its lease expired and steps down. Held
+// past the heartbeat timeout, it also finds every job it knew of stale, so its
+// watchdog may try to requeue them before it learns that it no longer leads.
 func (h *harness) runLeaderPause(ctx context.Context) error {
 	lp := &leaderPause{workerLine: map[*proc]int{}}
 	h.lp = lp
@@ -160,12 +166,119 @@ func (h *harness) runLeaderPause(ctx context.Context) error {
 	h.logf("leader-pause: %s became leader %.1fs after the pause", lp.newLeader.node, (lp.electedAt - lp.pausedAt).Seconds())
 
 	// 4. Resume the old leader. It wakes up still believing it leads.
+	if h.opt.leaderHold > 0 {
+		h.logf("leader-pause: holding %s stopped for another %s", leader.node, h.opt.leaderHold)
+		until := h.start.Add(lp.electedAt + h.opt.leaderHold)
+		if _, err := waitFor(ctx, h.opt.poll, time.Until(until), func() bool { return false }); err != nil {
+			return err
+		}
+	}
+	lp.wakeLine = len(readLines(leader.log))
 	if err := h.sig.send(leader, syscall.SIGCONT); err != nil {
 		return err
 	}
 	lp.resumedAt = time.Since(h.start)
 	h.logf("leader-pause: resumed old leader %s after %.1fs stopped", leader.node, (lp.resumedAt - lp.pausedAt).Seconds())
 	return nil
+}
+
+// waking is what the old leader did once it was resumed, by its own log and up
+// to its next election as leader, if there was one.
+type waking struct {
+	stepDown string   // why it stepped down
+	watchdog string   // its watchdog's refused proposal, or ""
+	cleared  []string // entries of its own that the new leader made it discard
+	acted    []string // requeues and failures it carried out, which must not happen
+	again    string   // its line on becoming leader again, or ""
+}
+
+func (lp *leaderPause) waking() waking {
+	const unknown = "not logged"
+	w := waking{stepDown: unknown}
+	lease, vote, reply, stepped := false, false, false, false
+	for i, l := range linesFrom(lp.oldLeader.log, lp.wakeLine) {
+		if strings.Contains(l, becameLeader) {
+			w.again = l
+			break // from here on it may requeue like any leader
+		}
+		numbered := fmt.Sprintf("%4d: %s", lp.wakeLine+i+1, l)
+		switch {
+		case strings.Contains(l, "failed to contact quorum of nodes, stepping down"):
+			lease = true
+		case strings.Contains(l, "lost leadership because received a requestVote with a newer term"):
+			vote = true
+		case strings.Contains(l, "peer has newer term, stopping replication"):
+			reply = true
+		case strings.Contains(l, "raft: entering follower state") && !stepped:
+			stepped = true
+			// Raft's main thread writes the first two just before it steps down for
+			// that reason. The third comes from another goroutine, so it may only
+			// have been on its way.
+			switch {
+			case lease:
+				w.stepDown = "lease expired: it could not reach a quorum"
+			case vote:
+				w.stepDown = "newer term, in a vote request"
+			case reply:
+				w.stepDown = "newer term, in a follower's reply"
+			case !strings.Contains(l, "leader-address= "):
+				w.stepDown = "newer term, in the new leader's append"
+			}
+		case strings.Contains(l, "coordinator: WARNING — could not requeue stale jobs"):
+			w.watchdog = numbered
+		case strings.Contains(l, "raft: clearing log suffix"):
+			w.cleared = append(w.cleared, numbered)
+		case strings.Contains(l, "coordinator: requeued") || strings.Contains(l, "PERMANENTLY_FAILED"):
+			w.acted = append(w.acted, numbered)
+		}
+	}
+	return w
+}
+
+// staleAfter is the coordinator's heartbeat timeout. A leader stopped for less
+// finds no job stale on waking, so its watchdog has nothing to propose.
+const staleAfter = 10 * time.Second
+
+// wakingReport says which came first on waking, stepping down or the watchdog.
+// It goes by whether the watchdog's warning is there, not by where: the warning
+// is printed only once the proposal has been refused, which is after the
+// step-down either way.
+func (lp *leaderPause) wakingReport() []string {
+	w := lp.waking()
+	out := []string{"stepped down because: " + w.stepDown}
+	switch {
+	case w.watchdog != "":
+		out = append(out, "first on waking: the watchdog, which tried to requeue while the node still thought it led",
+			"  "+w.watchdog)
+	case lp.resumedAt-lp.pausedAt < staleAfter:
+		out = append(out, fmt.Sprintf("first on waking: not tested; stopped for less than %s, no job could look stale", staleAfter))
+	default:
+		out = append(out, "first on waking: the step-down; the watchdog proposed nothing")
+	}
+	if len(w.cleared) == 0 {
+		out = append(out, "entries it wrote that were discarded: none logged")
+	} else {
+		out = append(out, "entries it wrote that were discarded:")
+		for _, l := range w.cleared {
+			out = append(out, "  "+l)
+		}
+	}
+	if w.again != "" {
+		out = append(out, "it was elected again later: "+w.again)
+	}
+	return out
+}
+
+// checkLeaderPause: nothing the old leader tried after waking took effect. Check
+// 5 backs this up from the replicated state, where a requeue that did commit
+// would be a rescue with no cause.
+func (h *harness) checkLeaderPause() result {
+	r := result{name: "the old leader requeued and failed no job after waking", pass: true, extra: true}
+	for _, l := range h.lp.waking().acted {
+		r.pass = false
+		r.addf("%s: %s", h.lp.oldLeader.node, strings.TrimSpace(l))
+	}
+	return r
 }
 
 // reportLeaderPause prints the scenario's timeline, everything the old leader
@@ -207,6 +320,9 @@ func (h *harness) reportLeaderPause() {
 		}
 	}
 	fmt.Printf("  old leader requeue lines after waking: %d\n", attempted)
+	for _, l := range lp.wakingReport() {
+		fmt.Printf("  %s\n", l)
+	}
 
 	// How the workers coped: redirects and errors logged after the pause.
 	fmt.Println()
