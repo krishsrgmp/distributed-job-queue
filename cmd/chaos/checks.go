@@ -452,12 +452,14 @@ func (h *harness) checkEffects(st *state) result {
 			reran++
 			r.addf("job %s ran %d times, %s:", id, len(execs[id]), timesApplied(len(apps)))
 			for _, rec := range execs[id] {
-				verdict := "effect not applied (already applied)"
+				var verdict string
 				switch {
 				case rec.Outcome != effects.OutcomeSuccess:
 					verdict = rec.Outcome + ", no effect"
 				case len(apps) > 0 && rec.ExecutionID == apps[0].ExecutionID:
 					verdict = "effect APPLIED"
+				default:
+					verdict = h.whyNotApplied(rec, apps)
 				}
 				r.addf("  %s  %s execution=%s  %s", h.at(rec.AtUnixNano),
 					h.execLabel(st, rec.WorkerID, rec.ExecutionID), rec.ExecutionID, verdict)
@@ -479,6 +481,60 @@ func (h *harness) checkEffects(st *state) result {
 		r.addf("applied effect for a job this run did not submit: %s", id)
 	}
 	return r
+}
+
+// Labels for a successful execution whose effect is not the applied one.
+const (
+	labelAlreadyApplied = "effect not applied (already applied)"
+	labelStoreError     = "effect not applied (the worker logged an effect store error)"
+	labelKilledBefore   = "effect not applied (worker killed before applying it)"
+	labelUnexplained    = "effect not applied (the worker's log does not show why)"
+)
+
+// whyNotApplied labels a successful execution whose effect is not in the store.
+// It only describes: the check's verdict never depends on it.
+//
+// The worker's own log decides. If it has no line about the effect, the worker
+// may have been killed first, but only a kill before the winning effect was
+// applied proves that. After a later kill, the worker may have found the effect
+// already there and died before logging so.
+func (h *harness) whyNotApplied(rec effects.Record, apps []effects.Applied) string {
+	var w *proc
+	for p, id := range h.workerIDs {
+		if id == rec.WorkerID {
+			w = p
+		}
+	}
+	if w == nil {
+		return labelUnexplained
+	}
+
+	recorded, movedOn := false, false
+	for _, l := range readLines(w.log) {
+		if !recorded {
+			m := recordRe.FindStringSubmatch(l)
+			recorded = m != nil && m[2] == rec.ExecutionID
+			continue
+		}
+		if receivedRe.MatchString(l) {
+			movedOn = true // the lines from here on are about another execution
+			break
+		}
+		if m := alreadyAppliedRe.FindStringSubmatch(l); m != nil && m[1] == rec.JobID {
+			return labelAlreadyApplied
+		}
+		if m := applyErrorRe.FindStringSubmatch(l); m != nil && m[1] == rec.JobID {
+			return labelStoreError
+		}
+	}
+
+	// A worker logs the record right after writing it. So a record with no log
+	// line is also from a worker that died there.
+	appliedLater := len(apps) == 0 || apps[0].AtUnixNano > w.killedAt.UnixNano()
+	if !movedOn && !w.killedAt.IsZero() && appliedLater {
+		return labelKilledBefore
+	}
+	return labelUnexplained
 }
 
 func timesApplied(n int) string {

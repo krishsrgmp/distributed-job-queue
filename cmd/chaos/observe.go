@@ -26,6 +26,10 @@ var (
 	// before it in the same log (a worker runs one job at a time), it ties an
 	// execution id to the attempt it ran under.
 	recordRe = regexp.MustCompile(`worker: side effect recorded job id=(\S+) execution=(\S+)`)
+	// What a worker logs when its effect did not go in: another execution's was
+	// already there, or the store failed.
+	alreadyAppliedRe = regexp.MustCompile(`worker: effect already applied job id=(\S+) by execution=`)
+	applyErrorRe     = regexp.MustCompile(`worker: ERROR — effect for job id=(\S+) attempt=\d+ not applied`)
 )
 
 // findLine returns the 1-based number and text of the first line in path that
