@@ -249,6 +249,8 @@ Each has one execution of the attempt that completed, and one applied effect.
 
 - **A lost poll reply:** a job dispatched just as the leader dies, so no worker receives it. Check 5 has a
   cause for it, but no recorded run produced one, and no earlier run that had check 5 did either.
+  *Update, 2026-12-23:* a later `leader-kills` run produced one, and check 5 accounted for it. See
+  [FINDINGS.md](../FINDINGS.md#phase-3-kills-restarts-and-quorum-loss).
 - **A report that arrives after its job was taken back during an outage.** Check 5 counts "lost" and
   "late" reports as one cause. All 14 in these runs were lost: the worker gave up.
 - **A job capped by outages alone,** which check 5 would fail.

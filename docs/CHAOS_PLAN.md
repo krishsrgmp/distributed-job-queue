@@ -35,7 +35,7 @@ Rules for the whole phase:
 | The leader's log replication to a dead peer backs off to 10.24 s, uncapped by the heartbeat. | Catch-up after a 20 s outage can take 10 s or more. That is normal; the limit is 30 s. |
 | gRPC reconnects back off 1 s, 1.6 s, 2.6 s and so on. | After 30 s down, a worker may not retry a restarted node for over 10 s. The harness's direct submits cap this backoff at 50 ms, and `proveCaughtUp` uses a new client each time, so neither inherits it. |
 | A Raft follower checks for its leader on a random 1-2 s timer, and refuses to back a candidate until its own check has failed. | A new leader needs both survivors to have noticed, which takes up to about 3 s. This decides the failover time. |
-| Workers stop heartbeating before they call `CompleteJob`, which gives up after 12 tries (17 s of backoff). | A finished job can be rescued while its worker is alive and still reporting. |
+| Workers stop heartbeating before they call `CompleteJob`, which gives up after 12 tries (17 s of backoff). *Since 2026-12-23 it keeps trying for its full 30 s.* | A finished job can be rescued while its worker is alive and still reporting. |
 | A killed worker leaves an execution record only if its work had finished. | "Dispatched more than once" and "work finished more than once" are different counts. Report both. |
 | Coordinator and worker log lines have 1 s resolution. | Order events by log line position where possible. Time matches allow 2 s. |
 

@@ -8,6 +8,11 @@
 | Baseline, after fix | 1 coordinator, 4 workers, 500 jobs | 500/500 | 1.8 jobs/sec | 137s / 262s / 273s |
 | HA failover | 3-node Raft, 4 workers, 500 jobs, leader killed mid-run | 500/500 | 1.7 jobs/sec | n/a |
 
+"Completed" here means finished. The load test counted PERMANENTLY_FAILED jobs as
+completed when these runs were made, so 500/500 says that every job finished, not
+that every job succeeded. It now reports the two separately: a 100-job run on
+2026-12-23 (3 nodes, 4 workers) ended with 100 COMPLETED and 0 PERMANENTLY_FAILED.
+
 Latency is dominated by queue wait: 500 jobs arrive in ~250ms and 4 workers
 drain them.
 
@@ -71,8 +76,9 @@ What remains:
   rescue.** This is why the worker-pause and poison pauses last about 45 s.
 - **No mixed-version clusters.** The fencing fields are new proto fields that
   an older binary would ignore, so an upgrade stops the whole cluster first.
-- **A worker can run out of tries to report a finished job** when leaders die
-  in quick succession. See Phase 3 below. Not fixed yet.
+- **A worker still gives up on reporting a finished job after 30 s.** An outage
+  about that long can lose the report, and the work is done again. See Phase 3
+  below.
 
 ## Phase 1: reproducing the fencing gap (before)
 
@@ -260,21 +266,22 @@ and the same key with a different payload was refused with ALREADY_EXISTS. A
 The harness now also kills and restarts processes, and has a fifth check: every
 rescue must match exactly one fault the harness caused. All 19 recorded runs,
 made on 2026-12-21, passed every check. The runs, their numbers and their limits
-are in [docs/CHAOS_RESULTS.md](docs/CHAOS_RESULTS.md).
+are in [docs/CHAOS_RESULTS.md](docs/CHAOS_RESULTS.md). Six more runs, made on
+2026-12-23 after the fix below, are described here only.
 
-### The client's retry limit counts tries, not time (not fixed yet)
+### The client's retry limit counted tries, not time (fixed)
 
-**What happens.** A worker finishes a job, but gives up on reporting it while the
-cluster is still recovering. If the report never committed, the job is rescued
-and its work is done again.
+**What happened.** A worker finished a job, but gave up on reporting it while the
+cluster was still recovering. If the report never committed, the job was rescued
+and its work was done again.
 
-**Cause.** `internal/client` allows 12 tries per call. The worker gives
-`CompleteJob` 30 s, but the tries can run out long before that. Every answer
-uses one up, including a redirect. After a leader dies, a node that has not
+**Cause.** `internal/client` allowed 12 tries per call. The worker gives
+`CompleteJob` 30 s, but the tries could run out long before that. Every answer
+used one up, including a redirect. After a leader dies, a node that has not
 noticed yet still redirects to it, so one round of "redirected to node1, node1
-refuses the connection" costs two tries, and only the second one waits.
+refuses the connection" cost two tries, and only the second one waited.
 
-**Evidence.** It happened to one worker in each of the three recorded
+**Evidence, before the fix.** It happened to one worker in each of the three recorded
 `leader-kills` runs, where the five kills all fell within 10 s:
 
 | Run | Job | Tries that got a redirect | Tries that failed or found no leader | Gave up after | Result |
@@ -293,9 +300,43 @@ refuses the connection" costs two tries, and only the second one waits.
 and a repeat of the work. A rescue also counts toward the limit of three, so in
 principle this could help push a healthy job over it. That was not seen.
 
-**Possible fix.** Limit the call by time only, or stop counting redirects as
-tries.
-
-In `quorum-loss` the same limit is reached after about 17 s, and all four jobs in
+In `quorum-loss` the same limit was reached after about 17 s, and all four jobs in
 flight were rescued in each run. That outage lasts about as long as the 30 s
 limit, so limiting by time only might not be enough there.
+
+**Fix.** A call with a deadline now retries until the deadline, however many tries
+that takes. A call without one (`PollJob`, `SendHeartbeat`) still stops at 12.
+With no try limit, redirects must not become a busy loop, so no address is tried
+twice in one call without a wait in between. That covers two nodes naming each
+other, and a node naming itself.
+
+**After the fix.** Three `leader-kills` and three `quorum-loss` runs, made on
+2026-12-23 with the same flags as before. All six passed every check.
+
+| Run | Reports that needed a retry | Most tries | Reports past 12 tries | Reports given up | Rescues |
+|---|---|---|---|---|---|
+| leader-kills 1 | 12 | 7 | 0 | 0 | 0 |
+| leader-kills 2 | 7 | 13 | 1 | 0 | 1 lost poll reply |
+| leader-kills 3 | 7 | 13 | 1 | 0 | 0 |
+| quorum-loss 1 | 4 | 19 | 4 | 2 | 2 lost reports |
+| quorum-loss 2 | 4 | 19 | 4 | 2 | 2 lost reports |
+| quorum-loss 3 | 4 | 19 | 4 | 4 | 4 lost reports |
+
+- **`leader-kills`: no report was given up.** The fix was needed in two of the
+  three runs. In each, one report (`057cc22e` in run 2, `ea09c434` in run 3) got
+  nowhere in 12 tries and was accepted on the 13th, 11 s and 10 s after it began.
+  The old limit would have ended both. Run 1 never came near 12 tries, so it says nothing
+  about the fix.
+- **`quorum-loss`: better, not solved.** Before, all 12 reports in flight were
+  given up after 17 s. Now 4 of the 12 were accepted, on the 19th try after 29 s,
+  and 8 were given up at 30 s. The leader came back at almost the same moment as
+  the limit. Those 8 jobs were rescued, their work ran twice, and each effect was
+  applied once.
+- **The rescue in `leader-kills` 2 is a different problem.** A leader died after
+  committing a dispatch of job `e8cd412e` and before answering, so no worker
+  received it. The job waited to be rescued, and ran once. No recorded Phase 3 run
+  had produced this case. The fix does not affect it.
+- **The new wait after a redirect never happened in these runs.** No node named
+  itself, and no two named each other. Only unit tests cover that rule.
+- Three runs of each scenario show that the limit no longer cuts these reports
+  short. They do not measure how often a report is lost.

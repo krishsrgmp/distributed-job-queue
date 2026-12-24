@@ -131,6 +131,8 @@ Results are in [docs/CHAOS_RESULTS.md](docs/CHAOS_RESULTS.md) for the kill scena
 | Baseline, after fix | 1 coordinator, 4 workers, 500 jobs | 500/500 | 1.8 jobs/sec |
 | HA failover | 3-node Raft, 4 workers, 500 jobs, leader killed mid-run | 500/500 | 1.7 jobs/sec |
 
+"Completed" here means finished. The load test counted `PERMANENTLY_FAILED` jobs as completed when these runs were made, so 500/500 says that every job finished, not that every job succeeded. It now reports the two separately.
+
 The before-fix figure is low because the load test waited on the stuck job until its timeout, not because the fix made the system faster.
 
 After the failover run, the three nodes' databases were byte-identical.
@@ -155,6 +157,13 @@ The kill scenarios and the held leader-pause, on one machine with simulated work
 | Leader-pause, `--leader-hold 15s` | 3 | In two runs the old leader woke and tried to requeue jobs, and was refused. In the third it did not try |
 | Failover-time | 1 (20 trials) | Min 1.312 s, median 2.016 s, max 2.781 s from the kill to the next acknowledged write |
 
+After a fix to the client's retry limit, three more runs each of leader-kills and quorum-loss passed every check:
+
+| Scenario | Finished jobs whose report was given up, before | After |
+|---|---|---|
+| Leader-kills | 1 in each of 3 runs, after 10-12 s | None in 3 runs. Two reports were accepted on the 13th try, past the old limit of 12 |
+| Quorum-loss | 4 in each of 3 runs, after 17 s | 2, 2 and 4, after 30 s. The outage lasts about as long as the time a worker keeps trying |
+
 Every completed job had exactly one applied effect, including those whose work ran twice. The full tables, and what these runs do not show, are in [docs/CHAOS_RESULTS.md](docs/CHAOS_RESULTS.md).
 
 Bugs found and fixed along the way:
@@ -162,6 +171,7 @@ Bugs found and fixed along the way:
 - **Silent persist failure.** Under load a SQLite write hit `SQLITE_BUSY`, and the coordinator logged a warning but still told the worker "success". One job in 500 stayed `RUNNING` forever. Fixed with a busy timeout and by returning the error.
 - **`CompleteJob` erased job history.** It saved a nearly empty job record and reset `retry_count` and `run_after`. Fixed by having the FSM read the real job first.
 - **Heartbeat reset ran before log replay finished.** A newly elected leader could reset heartbeats before older entries were applied, letting the watchdog wrongly reclaim in-flight jobs. A flaky test exposed it, and `raft.Barrier` fixed it.
+- **A worker could give up on reporting a finished job too early.** The client allowed 12 tries per call, and redirects to a dead leader used them up. A call with a deadline now retries until the deadline.
 - **A stale worker could complete a reassigned job.** Found with the chaos harness and fixed with fencing and idempotent effects; see the delivery guarantee below.
 
 Details are in [FINDINGS.md](FINDINGS.md).
@@ -211,11 +221,10 @@ The full reasoning is in [docs/HA_PLAN.md](docs/HA_PLAN.md).
 - **Local demo scale.** The topology is a fixed 3 nodes on localhost, gRPC is plaintext with no authentication, and the queue never evicts finished jobs from memory.
 - **No rolling upgrades.** New proto fields that an older binary would ignore carry the fencing data, so an upgrade stops the whole cluster first.
 - **Requeued jobs go to the back of the queue, with no backoff after a rescue.**
-- **The worker's `main` package has no tests, and the coordinator's has only two.** The queue, FSM, store, cluster, client and effects packages are tested, and failover and fencing are verified by live runs of the chaos harness.
-- **A worker can run out of tries to report a finished job.** The client allows 12 tries per call, and redirects to a leader that has just died use them up. When leaders die in quick succession, a worker can give up after 10-12 s. If the report never committed, the job is rescued and its work runs again; its effect is still applied once. Not fixed yet; see [FINDINGS.md](FINDINGS.md#phase-3-kills-restarts-and-quorum-loss).
+- **The worker's `main` package has only one test, and the coordinator's only two.** The queue, FSM, store, cluster, client and effects packages are tested, and failover and fencing are verified by live runs of the chaos harness.
+- **A worker gives up on reporting a finished job after 30 s.** If the cluster has no leader for about that long, the report can be lost. The job is then rescued and its work runs again; its effect is still applied once. See [FINDINGS.md](FINDINGS.md#phase-3-kills-restarts-and-quorum-loss).
 - **`stop-system.sh` uses `kill -9`,** so it is a hard stop, not a graceful shutdown.
 
 ## What's next
 
-- A fix for the client's retry limit, described under limitations.
 - A worker sweep, plus runs with near-zero job time, to find the coordinator's own throughput ceiling, and Docker Compose packaging.

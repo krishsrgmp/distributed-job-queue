@@ -29,9 +29,9 @@ const (
 	// the context the caller passes to Call.
 	perAttemptTimeout = 5 * time.Second
 
-	// maxAttempts is generous because the alternative to retrying a
-	// CompleteJob is orphaning a finished job until the watchdog reclaims it
-	// and some worker redoes the work.
+	// maxAttempts bounds a call whose context has no deadline, which would
+	// otherwise retry forever. A call with a deadline has no such limit: tries
+	// can run out long before the time does, since redirects use them up too.
 	maxAttempts = 12
 
 	minBackoff = 250 * time.Millisecond
@@ -48,6 +48,8 @@ type Client struct {
 	current string
 	conns   map[string]*grpc.ClientConn
 	clients map[string]pb.JobQueueClient
+
+	backoff func(attempt int) time.Duration // replaced in tests
 }
 
 // New returns a Client over the given coordinator gRPC addresses. Any one of
@@ -62,6 +64,7 @@ func New(addrs []string) (*Client, error) {
 		current: addrs[0],
 		conns:   make(map[string]*grpc.ClientConn, len(addrs)),
 		clients: make(map[string]pb.JobQueueClient, len(addrs)),
+		backoff: backoff,
 	}
 	for _, addr := range addrs {
 		if _, err := c.connect(addr); err != nil {
@@ -131,81 +134,119 @@ func (c *Client) rotate() string {
 }
 
 // Call runs fn against the current leader, following redirects and retrying
-// transient failures until ctx expires or the attempts are exhausted.
+// transient failures until ctx expires. If ctx has no deadline, it stops after
+// maxAttempts tries instead.
 //
 // It returns the RPC's error unchanged for outcomes that are real answers —
 // NotFound, InvalidArgument, and a FailedPrecondition that is about the job
 // rather than about leadership. Those mean the cluster understood the request;
-// retrying elsewhere would not change anything.
+// retrying elsewhere would not change anything. If it gives up, the error says
+// how many tries it made and for how long, and wraps the last one's error.
+//
+// A redirect is followed at once, but no address is tried twice without a wait
+// in between. So nodes that redirect to each other, or to themselves, cannot
+// make Call spin.
 func (c *Client) Call(ctx context.Context, op string, fn func(context.Context, pb.JobQueueClient) error) error {
+	limit := maxAttempts
+	if _, ok := ctx.Deadline(); ok {
+		limit = 0
+	}
+	start := time.Now()
+	attempt := 0
 	var lastErr error
 
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			if lastErr != nil {
-				return lastErr
-			}
-			return err
-		}
+	addr := c.Leader()
+	tried := map[string]bool{} // addresses tried since the last wait
 
-		addr := c.Leader()
-		cl, err := c.connect(addr)
-		if err != nil {
-			lastErr = err
-			c.rotate()
-			continue
-		}
-
-		attemptCtx, cancel := context.WithTimeout(ctx, perAttemptTimeout)
-		err = fn(attemptCtx, cl)
-		cancel()
-
+	for ctx.Err() == nil && (limit == 0 || attempt < limit) {
+		attempt++
+		tried[addr] = true
+		err := c.try(ctx, addr, fn)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
 
-		switch detail, isRedirect := NotLeaderDetail(err); {
-		case isRedirect && detail.LeaderAddr != "":
-			// The cluster told us exactly where to go.
-			if detail.LeaderAddr != addr {
-				log.Printf("client: %s redirected from %s to leader %s (%s)",
-					op, addr, detail.LeaderId, detail.LeaderAddr)
-			}
-			c.switchTo(detail.LeaderAddr)
+		detail, isRedirect := NotLeaderDetail(err)
+		if !isRedirect && !isTransient(err) {
+			return err
+		}
+		if ctx.Err() != nil {
+			break // no time for another try, so don't log one
+		}
 
-		case isRedirect:
-			// An election is in progress. This is "come back shortly", not a
-			// failure — wait, then try a different node in case one of them
-			// has already won.
+		if isRedirect && detail.LeaderAddr != "" && !tried[detail.LeaderAddr] {
+			// The cluster told us exactly where to go. Go there even if a
+			// concurrent call moves the client meanwhile: that could be to an
+			// address this call has just tried.
+			log.Printf("client: %s redirected from %s to leader %s (%s)",
+				op, addr, detail.LeaderId, detail.LeaderAddr)
+			c.switchTo(detail.LeaderAddr)
+			addr = detail.LeaderAddr
+			continue
+		}
+
+		wait := c.backoff(attempt)
+		if isRedirect {
+			// Either an election is in progress, or the node is out of date: it
+			// names itself, or a node that has just sent us elsewhere. This is
+			// "come back shortly", not a failure — wait, then try a different
+			// node in case one of them has already won.
 			//
 			// Logged after the wait, unlike the transient case: a concurrent
 			// call can move the client meanwhile, so the next address is not
 			// known until rotate has run.
-			wait := backoff(attempt)
+			cause := "no leader known"
+			switch detail.LeaderAddr {
+			case "":
+			case addr:
+				cause = "it names itself as leader"
+			default:
+				cause = fmt.Sprintf("redirected to %s (%s), which was just tried", detail.LeaderId, detail.LeaderAddr)
+			}
 			sleep(ctx, wait)
-			logRetry(op, addr, c.rotate(), attempt, wait, "no leader known")
-
-		case isTransient(err):
+			from := addr
+			addr = c.rotate()
+			logRetry(op, from, addr, attempt, limit, wait, cause)
+		} else {
 			// Node down, shutting down, or too slow. Try the next one.
-			wait := backoff(attempt)
-			logRetry(op, addr, c.rotate(), attempt, wait, fmt.Sprintf("transient error: %v", err))
+			logRetry(op, addr, c.rotate(), attempt, limit, wait, fmt.Sprintf("transient error: %v", err))
 			sleep(ctx, wait)
-
-		default:
-			return err
+			addr = c.Leader()
 		}
+		clear(tried)
 	}
 
-	return fmt.Errorf("client: %s gave up after %d attempts: %w", op, maxAttempts, lastErr)
+	if lastErr == nil {
+		lastErr = ctx.Err() // expired before the first try
+	}
+	return fmt.Errorf("client: %s gave up after %d attempts in %s: %w",
+		op, attempt, time.Since(start).Round(time.Millisecond), lastErr)
+}
+
+// try runs fn once, against addr. An address that cannot even be dialed counts
+// as unavailable, like a node that is down.
+func (c *Client) try(ctx context.Context, addr string, fn func(context.Context, pb.JobQueueClient) error) error {
+	cl, err := c.connect(addr)
+	if err != nil {
+		return status.Error(codes.Unavailable, err.Error())
+	}
+	ctx, cancel := context.WithTimeout(ctx, perAttemptTimeout)
+	defer cancel()
+	return fn(ctx, cl)
 }
 
 // logRetry records a retry the caller never sees. Without it, a call that is
 // slow because of an election or a dead node leaves no trace in the log. next is
 // where the client now points; after the last attempt nothing is sent there.
-func logRetry(op, tried, next string, attempt int, wait time.Duration, cause string) {
-	log.Printf("client: %s attempt %d/%d at %s: %s; backoff %s, next %s",
-		op, attempt, maxAttempts, tried, cause, wait, next)
+// limit is 0 for a call bounded by its deadline.
+func logRetry(op, tried, next string, attempt, limit int, wait time.Duration, cause string) {
+	n := fmt.Sprint(attempt)
+	if limit > 0 {
+		n = fmt.Sprintf("%d/%d", attempt, limit)
+	}
+	log.Printf("client: %s attempt %s at %s: %s; backoff %s, next %s",
+		op, n, tried, cause, wait, next)
 }
 
 // NotLeaderDetail extracts the redirect from a gRPC error, if it carries one.
