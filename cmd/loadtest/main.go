@@ -17,6 +17,7 @@ import (
 	"database/sql"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"sort"
@@ -119,24 +120,22 @@ func main() {
 		len(submitted), *numJobs, submitDone.Sub(start).Round(time.Millisecond), failures)
 
 	// ── Watch phase ──────────────────────────────────────────────────────────
-	// A job is "done" once jobs.db reports it in a terminal status:
-	// COMPLETED (2), FAILED (3), or PERMANENTLY_FAILED (4). FAILED is treated
-	// as terminal here per this tool's definition, even though the queue's
-	// retry logic normally moves a transiently-failed job back to PENDING.
-	completed := make(map[string]time.Time, len(submitted))
+	// A job is done once a database reports it in a terminal status; see
+	// scanTerminal for which those are.
+	finished := make(map[string]outcome, len(submitted))
 
 	ticker := time.NewTicker(*pollEvery)
 	defer ticker.Stop()
 	deadline := start.Add(*timeout)
 	timedOut := false
 
-	for len(completed) < len(submitted) {
+	for len(finished) < len(submitted) {
 		<-ticker.C
 
 		now := time.Now()
-		newlyDone := scanTerminalAll(dbs, submitted, completed, now)
+		newlyDone := scanTerminalAll(dbs, submitted, finished, now)
 		if newlyDone > 0 {
-			log.Printf("loadtest: %d/%d done", len(completed), len(submitted))
+			log.Printf("loadtest: %d/%d done", len(finished), len(submitted))
 		}
 
 		if !now.Before(deadline) {
@@ -145,54 +144,88 @@ func main() {
 		}
 	}
 
-	var lastCompletion time.Time
-	for _, t := range completed {
-		if t.After(lastCompletion) {
-			lastCompletion = t
-		}
-	}
-
-	// ── Report ───────────────────────────────────────────────────────────────
-	end := lastCompletion
-	if timedOut || end.IsZero() {
-		end = time.Now()
-	}
-	wall := end.Sub(start)
-
-	latencies := make([]float64, 0, len(completed))
-	for id, done := range completed {
-		latencies = append(latencies, float64(done.Sub(submitted[id]).Microseconds())/1000.0)
-	}
-	sort.Float64s(latencies)
-
-	var throughput float64
-	if wall > 0 {
-		throughput = float64(len(completed)) / wall.Seconds()
-	}
-
-	fmt.Println()
-	fmt.Println("──────────── load test results ────────────")
-	fmt.Printf("jobs submitted      : %d\n", len(submitted))
-	fmt.Printf("jobs completed      : %d\n", len(completed))
-	if timedOut {
-		fmt.Printf("status              : TIMED OUT after %s (%d still unfinished)\n",
-			timeout.Round(time.Millisecond), len(submitted)-len(completed))
-	} else {
-		fmt.Printf("status              : all jobs reached a terminal state\n")
-	}
-	fmt.Printf("wall-clock time     : %s\n", wall.Round(time.Millisecond))
-	fmt.Printf("throughput          : %.1f jobs/sec\n", throughput)
-	if len(latencies) > 0 {
-		fmt.Printf("latency p50         : %.0f ms\n", percentile(latencies, 0.50))
-		fmt.Printf("latency p95         : %.0f ms\n", percentile(latencies, 0.95))
-		fmt.Printf("latency p99         : %.0f ms\n", percentile(latencies, 0.99))
-		fmt.Printf("latency min / max   : %.0f ms / %.0f ms\n", latencies[0], latencies[len(latencies)-1])
-	}
-	fmt.Println("───────────────────────────────────────────")
+	r := summarize(start, time.Now(), submitted, finished, timedOut)
+	r.timeout = *timeout
+	r.print(os.Stdout)
 
 	if timedOut {
 		os.Exit(1)
 	}
+}
+
+// outcome is how and when a job was first seen to have finished.
+type outcome struct {
+	status pb.JobStatus // COMPLETED or PERMANENTLY_FAILED
+	at     time.Time
+}
+
+// report is the run's results. Throughput and latency cover every job that
+// finished, COMPLETED and PERMANENTLY_FAILED alike: both used worker time, and
+// every earlier result was measured that way.
+type report struct {
+	submitted         int
+	completed         int
+	permanentlyFailed int
+	timedOut          bool
+	timeout           time.Duration
+	wall              time.Duration
+	throughput        float64   // finished jobs per second
+	latencies         []float64 // ms from submit to finish, sorted
+}
+
+func (r report) finished() int { return r.completed + r.permanentlyFailed }
+
+// summarize computes the report. The wall-clock time ends when the last job
+// finished, or at now if the run timed out.
+func summarize(start, now time.Time, submitted map[string]time.Time, finished map[string]outcome, timedOut bool) report {
+	r := report{submitted: len(submitted), timedOut: timedOut}
+
+	var end time.Time
+	for id, o := range finished {
+		if o.status == pb.JobStatus_COMPLETED {
+			r.completed++
+		} else {
+			r.permanentlyFailed++
+		}
+		if o.at.After(end) {
+			end = o.at
+		}
+		r.latencies = append(r.latencies, float64(o.at.Sub(submitted[id]).Microseconds())/1000.0)
+	}
+	sort.Float64s(r.latencies)
+
+	if timedOut || end.IsZero() {
+		end = now
+	}
+	r.wall = end.Sub(start)
+	if r.wall > 0 {
+		r.throughput = float64(r.finished()) / r.wall.Seconds()
+	}
+	return r
+}
+
+func (r report) print(w io.Writer) {
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "──────────── load test results ────────────")
+	fmt.Fprintf(w, "jobs submitted      : %d\n", r.submitted)
+	fmt.Fprintf(w, "COMPLETED           : %d\n", r.completed)
+	fmt.Fprintf(w, "PERMANENTLY_FAILED  : %d\n", r.permanentlyFailed)
+	if r.timedOut {
+		fmt.Fprintf(w, "status              : TIMED OUT after %s (%d still unfinished)\n",
+			r.timeout.Round(time.Millisecond), r.submitted-r.finished())
+	} else {
+		fmt.Fprintf(w, "status              : all jobs reached a terminal state\n")
+	}
+	fmt.Fprintf(w, "wall-clock time     : %s\n", r.wall.Round(time.Millisecond))
+	fmt.Fprintln(w, "throughput and latency include COMPLETED and PERMANENTLY_FAILED jobs:")
+	fmt.Fprintf(w, "throughput          : %.1f jobs/sec\n", r.throughput)
+	if n := len(r.latencies); n > 0 {
+		fmt.Fprintf(w, "latency p50         : %.0f ms\n", percentile(r.latencies, 0.50))
+		fmt.Fprintf(w, "latency p95         : %.0f ms\n", percentile(r.latencies, 0.95))
+		fmt.Fprintf(w, "latency p99         : %.0f ms\n", percentile(r.latencies, 0.99))
+		fmt.Fprintf(w, "latency min / max   : %.0f ms / %.0f ms\n", r.latencies[0], r.latencies[n-1])
+	}
+	fmt.Fprintln(w, "───────────────────────────────────────────")
 }
 
 // openDBs opens every comma-separated path read-only. A path that cannot even
@@ -241,10 +274,10 @@ func closeDBs(dbs []*sql.DB) {
 // it. A dead node's file simply stops changing; it never reports a job as done
 // that isn't, so unioning across every node's file is always safe and, so long
 // as at least one node is alive and applying, always current.
-func scanTerminalAll(dbs []*sql.DB, submitted, completed map[string]time.Time, now time.Time) int {
+func scanTerminalAll(dbs []*sql.DB, submitted map[string]time.Time, finished map[string]outcome, now time.Time) int {
 	n := 0
 	for _, db := range dbs {
-		got, err := scanTerminal(db, submitted, completed, now)
+		got, err := scanTerminal(db, submitted, finished, now)
 		if err != nil {
 			// Expected while a node is down or still starting; other nodes
 			// cover for it. Not logged per-tick to avoid drowning the output
@@ -256,14 +289,17 @@ func scanTerminalAll(dbs []*sql.DB, submitted, completed map[string]time.Time, n
 	return n
 }
 
-// scanTerminal queries one database for every job currently in a terminal
-// status and records a completion timestamp (now) for any submitted job we
-// haven't already marked done. Returns the count of newly-completed jobs.
-func scanTerminal(db *sql.DB, submitted, completed map[string]time.Time, now time.Time) (int, error) {
-	const q = `SELECT id FROM jobs WHERE status IN (?, ?, ?)`
+// scanTerminal records the status of every submitted job that one database
+// shows as finished and that we haven't already seen finish. It returns how many
+// it added.
+//
+// Only COMPLETED and PERMANENTLY_FAILED are terminal. FAILED is not: the queue
+// never stores it, and by its meaning such a job would still be retried. A job
+// never leaves a terminal status, so the first one seen is the final one.
+func scanTerminal(db *sql.DB, submitted map[string]time.Time, finished map[string]outcome, now time.Time) (int, error) {
+	const q = `SELECT id, status FROM jobs WHERE status IN (?, ?)`
 	rows, err := db.Query(q,
 		int32(pb.JobStatus_COMPLETED),
-		int32(pb.JobStatus_FAILED),
 		int32(pb.JobStatus_PERMANENTLY_FAILED),
 	)
 	if err != nil {
@@ -274,16 +310,17 @@ func scanTerminal(db *sql.DB, submitted, completed map[string]time.Time, now tim
 	n := 0
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var status int32
+		if err := rows.Scan(&id, &status); err != nil {
 			return n, err
 		}
 		if _, ours := submitted[id]; !ours {
 			continue
 		}
-		if _, seen := completed[id]; seen {
+		if _, seen := finished[id]; seen {
 			continue
 		}
-		completed[id] = now
+		finished[id] = outcome{status: pb.JobStatus(status), at: now}
 		n++
 	}
 	return n, rows.Err()
