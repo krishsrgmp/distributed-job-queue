@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/krishsrgmp/distributed-job-queue/actions/workflows/ci.yml/badge.svg)](https://github.com/krishsrgmp/distributed-job-queue/actions/workflows/ci.yml)
 
-A job queue written in Go. Clients submit jobs to a coordinator over gRPC, and workers poll for jobs, run them, and report back. Failed jobs retry with exponential backoff, and jobs whose worker goes silent are reclaimed by a heartbeat watchdog. The coordinator runs as a 3-node [hashicorp/raft](https://github.com/hashicorp/raft) cluster, so the queue keeps dispatching when one node dies. Each node mirrors the replicated state into its own SQLite database. In a 500-job test where the leader was killed mid-run, all 500 jobs finished and the three databases were byte-identical. A chaos harness pauses, kills and restarts workers and coordinators to check that a reclaimed worker's late report is rejected, a job's effect is applied once even when its work runs twice, a job that kills every worker ends instead of looping, and the cluster refuses writes without a quorum and recovers afterwards.
+A job queue written in Go. Clients submit jobs to a coordinator over gRPC, and workers poll for jobs, run them, and report back. Failed jobs retry with exponential backoff, and jobs whose worker goes silent are reclaimed by a heartbeat watchdog. The coordinator normally runs as a 3-node [hashicorp/raft](https://github.com/hashicorp/raft) cluster, so the queue keeps dispatching when one node dies. Each node mirrors the replicated state into its own SQLite database. In a 500-job test where the leader was killed mid-run, all 500 jobs finished and the three databases were byte-identical. A chaos harness pauses, kills and restarts workers and coordinators to check that a reclaimed worker's late report is rejected, a job's effect is applied once even when its work runs twice, a job that kills every worker ends instead of looping, and the cluster refuses writes without a quorum and recovers afterwards.
 
 ## Architecture
 
@@ -47,8 +47,10 @@ flowchart LR
 | `internal/client/` | Leader-tracking gRPC client and idempotent `Submit`, used by workers, the load test and the harness |
 | `internal/effects/` | Per-execution records and the shared first-write-wins effect store |
 | `internal/store/` | SQLite persistence |
-| `cmd/loadtest/` | Submits jobs and watches all three databases |
+| `cmd/loadtest/` | Submits jobs and watches every node's database |
 | `cmd/chaos/` | Chaos harness: starts a cluster, injects faults, checks invariants |
+| `cmd/ceiling/` | Measures the coordinator and the effect store without simulated work |
+| `scripts/` | The repeated throughput runs |
 | `proto/` | gRPC and Raft command definitions |
 
 ## How to run it
@@ -67,13 +69,17 @@ Start a 3-node cluster plus 4 workers (the argument is the worker count, default
 
 This builds `bin/coordinator` and `bin/worker`, starts three coordinators on `127.0.0.1:50051-50053` (Raft on `51051-51053`), waits for a leader, then starts the workers. Logs go to `logs/`, per-node data to `data/nodeN/`, and every PID to `.pids`.
 
+`NODES=1 ./start-system.sh 4` starts a 1-node cluster instead, to compare against. It survives no failure. A cluster keeps the size it was created with, so delete `data/` before changing it.
+
 Run the load test from the repository root:
 
 ```bash
 go run ./cmd/loadtest --jobs 500 --timeout 10m
 ```
 
-The default `--timeout` is 60 s, which is too short for 500 jobs at about 1.8 jobs/sec (a run takes roughly 280 s). The tool submits the jobs, watches all three nodes' `jobs.db` files, and prints throughput and latency percentiles when every job reaches a terminal state.
+The default `--timeout` is 60 s, which is too short for 500 jobs at about 1.8 jobs/sec (a run takes roughly 280 s). The tool submits the jobs, watches every node's `jobs.db` file, and prints throughput and latency percentiles when every job reaches a terminal state. For a 1-node cluster, add `--coordinators 127.0.0.1:50051 --db data/node1/jobs.db`.
+
+`scripts/sweep.sh`, `scripts/ceiling.sh` and `scripts/store.sh` repeat the throughput measurements below. The first two start their own clusters and wipe `data/` and `logs/`.
 
 To test failover, kill the leader's PID (find it in `logs/coordinator-*.log`, where the leader logs "became leader", and in `.pids`) while the load test runs. Kill by exact PID, not by pattern.
 
@@ -178,9 +184,19 @@ Details are in [FINDINGS.md](FINDINGS.md).
 
 ## What actually limits throughput
 
-At this load, throughput is bounded by the workers' simulated job time, not by the coordinator. Jobs sleep 1-3 s (mean 2 s), and 10% of runs fail and retry up to 3 times, about 1.11 runs per job. Four workers can therefore finish at most 4 / 2 s / 1.11, or about 1.80 jobs/sec, which matches the measured 1.8. Raft and SQLite add milliseconds per job and don't show at this load. The HA run's 1.7 fits the pause during failover.
+Median of three runs, in jobs/sec, on one laptop:
 
-The coordinator's own throughput ceiling has not been measured yet. That needs a run with more workers or shorter jobs.
+| | 1 node | 3 nodes | Limited by |
+|---|---|---|---|
+| Normal jobs, 2 / 4 / 8 workers | 0.89 / 1.76 / 3.48 | 0.87 / 1.73 / 3.18 | The simulated work |
+| Whole job, no simulated work | about 77 | about 41 | The shared effect store |
+| Coordinator alone | at least 3,442 | at least 497 | Not reached: still rising at 128 clients |
+
+- **With normal jobs, the workers are the limit.** Jobs sleep 2 s on average and run about 1.11 times, so four workers can finish at most 1.80 jobs/sec. Everything else adds about 21 ms per run on 1 node and 40 ms on 3.
+- **Without simulated work, the effect store is.** The evidence points to the busy disk: Raft's log and the workers' records are flushed to the same disk, which makes each write to the store slower.
+- **Three nodes here share one disk.** On separate machines the difference between 1 and 3 nodes could look very different.
+
+The tables, the tests behind this and what is still not known are in [FINDINGS.md](FINDINGS.md#phase-4-throughput).
 
 ## Design decisions and tradeoffs
 
@@ -210,6 +226,7 @@ The full reasoning is in [docs/HA_PLAN.md](docs/HA_PLAN.md).
 
 - It covers only effects that go through the store, keyed by job ID. Logs, metrics, the per-execution record and non-idempotent external calls happen once per run.
 - `PERMANENTLY_FAILED` does not mean "no effect". A run can apply the effect and then die, or a stale run can apply it after the job has failed. The store, not the job status, says whether the effect happened.
+- It assumes the machine keeps its power. On a Mac, a power cut could lose an effect already reported as done, because SQLite does not force the drive to write by default. Killing a process cannot. See [FINDINGS.md](FINDINGS.md#known-gaps).
 - An applied effect does not imply `COMPLETED`. The store and the coordinator are not updated in one transaction.
 - The effect must depend only on the job. The store keeps whichever run wrote first, and any of them must be acceptable.
 - A submit without a key can still be duplicated, and two such jobs are two effects.
@@ -218,13 +235,14 @@ The full reasoning is in [docs/HA_PLAN.md](docs/HA_PLAN.md).
 ## Other limitations
 
 - **Simulated jobs only.** Workers sleep and fail at random, and the "effect" is a row in a local SQLite file standing in for a real side effect.
-- **Local demo scale.** The topology is a fixed 3 nodes on localhost, gRPC is plaintext with no authentication, and the queue never evicts finished jobs from memory.
+- **Local demo scale.** The cluster is 1 or 3 nodes on localhost and cannot change size, gRPC is plaintext with no authentication, and the queue never evicts finished jobs from memory.
 - **No rolling upgrades.** New proto fields that an older binary would ignore carry the fencing data, so an upgrade stops the whole cluster first.
 - **Requeued jobs go to the back of the queue, with no backoff after a rescue.**
 - **The worker's `main` package has only one test, and the coordinator's only two.** The queue, FSM, store, cluster, client and effects packages are tested, and failover and fencing are verified by live runs of the chaos harness.
 - **A worker gives up on reporting a finished job after 30 s.** If the cluster has no leader for about that long, the report can be lost. The job is then rescued and its work runs again; its effect is still applied once. See [FINDINGS.md](FINDINGS.md#phase-3-kills-restarts-and-quorum-loss).
+- **Many busy workers can time out on the effect store.** With 16 workers and no simulated work, a few writes waited more than 5 s for its lock. Those jobs were retried and completed, but each such retry uses up one of a job's three. See [FINDINGS.md](FINDINGS.md#known-gaps).
 - **`stop-system.sh` uses `kill -9`,** so it is a hard stop, not a graceful shutdown.
 
 ## What's next
 
-- A worker sweep, plus runs with near-zero job time, to find the coordinator's own throughput ceiling, and Docker Compose packaging.
+- Docker Compose packaging.

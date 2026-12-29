@@ -52,9 +52,11 @@ CREATE TABLE IF NOT EXISTS applied_effects (
 // The file uses SQLite's default rollback journal, not WAL. Several worker
 // processes open it at the same moment on startup, and the store sees about
 // one write per job, so WAL's reader concurrency buys nothing here. The
-// default synchronous=FULL makes each applied effect durable before the worker
-// reports the job complete. busy_timeout makes concurrent writers wait their
-// turn rather than fail.
+// default synchronous=FULL syncs each applied effect before the worker reports
+// the job complete, so killing a process cannot lose it. On macOS a power cut
+// still can: SQLite leaves fullfsync off by default, and a plain fsync there does
+// not make the drive write its cache out. busy_timeout makes concurrent writers
+// wait their turn, for up to 5 s, rather than fail at once.
 func OpenApplied(dir string) (*AppliedStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("effects: create %s: %w", dir, err)

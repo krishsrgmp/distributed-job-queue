@@ -110,8 +110,9 @@ coordinator's state. The effect store protects the outside world.
 (`busy_timeout(5000)`). It uses the `modernc.org/sqlite` driver the project already has.
 It keeps SQLite's default rollback journal rather than WAL: every worker opens the file at
 the same moment on startup, the store sees about one write per job so WAL's concurrent
-readers buy nothing, and the default `synchronous=FULL` makes each effect durable before
-the worker reports completion.
+readers buy nothing, and the default `synchronous=FULL` syncs each effect before the worker
+reports completion, so killing a process cannot lose it. A power cut on a Mac still could:
+see Known gaps in [FINDINGS.md](../FINDINGS.md#known-gaps).
 
 ```sql
 CREATE TABLE IF NOT EXISTS applied_effects (

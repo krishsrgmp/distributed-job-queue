@@ -22,13 +22,19 @@ point, which stretched the run and gave 0.8 jobs/sec.
 
 ## What limits throughput
 
-Throughput at this load is bounded by the workers' simulated job time, not by
-the coordinator. Each simulated job sleeps 1-3 s (mean 2 s), and 10% of runs
-fail and are retried up to 3 times, which is about 1.11 runs per job. Four
-workers can therefore finish at most 4 / 2 s / 1.11 = about 1.80 jobs/sec,
-which matches the measured 1.8. Raft and SQLite add milliseconds per job, so
-they don't show at this load. The HA run's 1.7 fits the pause during the
-failover. The coordinator's own throughput ceiling has not been measured yet.
+With the default jobs, the workers' simulated job time is the limit, not the
+coordinator. Each simulated job sleeps 1-3 s (mean 2 s), and 10% of runs fail and
+are retried up to 3 times, which is about 1.11 runs per job. Four workers can
+therefore finish at most 4 / 2 s / 1.11 = about 1.80 jobs/sec, which matches the
+measured 1.8. Everything else adds about 21 ms to a run on 1 node and about 40 ms
+on 3 nodes.
+
+Without simulated work the limit is the shared effect store, at about 77 jobs/sec
+on 1 node and 41 on 3. The coordinator alone handles much more: at least 3,442
+and 497. [Phase 4](#phase-4-throughput) has the measurements.
+
+The HA run's 1.7 is not a sign of what the failover cost. Later 3-node runs with
+the same load and nothing killed gave 1.66 to 1.78.
 
 ## Bugs found and fixed
 
@@ -79,6 +85,18 @@ What remains:
 - **A worker still gives up on reporting a finished job after 30 s.** An outage
   about that long can lose the report, and the work is done again. See Phase 3
   below.
+- **With many busy workers, an effect write can hit the store's 5 s lock limit.**
+  With 16 real workers and no simulated work, this happened to 0, 1 and 1 of 3,200
+  jobs in three runs on 1 node, and to 10, 4 and 9 of 1,600 on 3 nodes. Each of
+  those 25 jobs was reported as failed, retried once and completed. But each such
+  retry uses up one of the three retries a job is allowed, although the job did
+  nothing wrong. It did not happen with 4 workers, or in the sweep with normal jobs.
+- **On a Mac, a power cut could lose an effect already reported as done.** SQLite
+  leaves `PRAGMA fullfsync` off by default, and the effect store does not turn it
+  on. Its sync then hands the data to the drive, but does not make the drive write
+  it out. Raft's log does ask for that, so the job could still be `COMPLETED` with
+  its effect missing. Killing a process cannot cause this. It comes from reading the
+  code and from the store's own settings; no power cut was tested.
 
 ## Phase 1: reproducing the fencing gap (before)
 
@@ -340,3 +358,209 @@ other, and a node naming itself.
   itself, and no two named each other. Only unit tests cover that rule.
 - Three runs of each scenario show that the limit no longer cuts these reports
   short. They do not measure how often a report is lost.
+
+## Phase 4: throughput
+
+Three questions: how throughput grows with workers, what the coordinator can do
+when workers are not the limit, and what limits a whole job. Measured on
+2026-12-27 and 2026-12-28, three runs per setup, each on a new cluster. Throughput
+is jobs divided by wall-clock time.
+
+```bash
+scripts/sweep.sh OUTDIR            # about 1 hour 40 minutes
+scripts/ceiling.sh OUTDIR          # about 1 hour
+scripts/store.sh flushers OUTDIR   # about 1 minute; "pause" for the other test
+MODES=store CONCURRENCY="1 4 8 16" scripts/ceiling.sh OUTDIR   # the store alone, 90 s
+```
+
+### Worker sweep
+
+The load test with 500 normal jobs (1-3 s of simulated work, 10% of runs fail).
+
+| Nodes | Workers | Round | COMPLETED | Wall-clock | Jobs/sec | p50 / p95 / p99 latency |
+|---|---|---|---|---|---|---|
+| 1 | 2 | 1 | 500/500 | 549.6 s | 0.91 | 277 / 522 / 545 s |
+| 1 | 2 | 2 | 500/500 | 568.7 s | 0.88 | 274 / 535 / 558 s |
+| 1 | 2 | 3 | 500/500 | 562.1 s | 0.89 | 282 / 533 / 554 s |
+| **1** | **2** | **median** | | **562.1 s** | **0.89** | **277 / 533 / 554 s** |
+| 3 | 2 | 1 | 500/500 | 567.4 s | 0.88 | 285 / 536 / 559 s |
+| 3 | 2 | 2 | 500/500 | 572.5 s | 0.87 | 281 / 543 / 566 s |
+| 3 | 2 | 3 | 500/500 | 576.0 s | 0.87 | 284 / 546 / 569 s |
+| **3** | **2** | **median** | | **572.5 s** | **0.87** | **284 / 543 / 566 s** |
+| 1 | 4 | 1 | 500/500 | 275.8 s | 1.81 | 138 / 263 / 273 s |
+| 1 | 4 | 2 | 500/500 | 283.5 s | 1.76 | 140 / 266 / 278 s |
+| 1 | 4 | 3 | 499/500 | 292.4 s | 1.71 | 140 / 265 / 277 s |
+| **1** | **4** | **median** | | **283.5 s** | **1.76** | **140 / 265 / 277 s** |
+| 3 | 4 | 1 | 500/500 | 288.8 s | 1.73 | 139 / 263 / 274 s |
+| 3 | 4 | 2 | 500/500 | 280.4 s | 1.78 | 139 / 265 / 274 s |
+| 3 | 4 | 3 | 500/500 | 300.6 s | 1.66 | 149 / 275 / 288 s |
+| **3** | **4** | **median** | | **288.8 s** | **1.73** | **139 / 265 / 274 s** |
+| 1 | 8 | 1 | 500/500 | 143.2 s | 3.49 | 70 / 135 / 140 s |
+| 1 | 8 | 2 | 500/500 | 156.0 s | 3.21 | 74 / 138 / 145 s |
+| 1 | 8 | 3 | 500/500 | 143.7 s | 3.48 | 70 / 133 / 139 s |
+| **1** | **8** | **median** | | **143.7 s** | **3.48** | **70 / 135 / 140 s** |
+| 3 | 8 | 1 | 500/500 | 158.9 s | 3.15 | 73 / 139 / 147 s |
+| 3 | 8 | 2 | 500/500 | 146.4 s | 3.41 | 71 / 137 / 144 s |
+| 3 | 8 | 3 | 500/500 | 157.2 s | 3.18 | 72 / 138 / 145 s |
+| **3** | **8** | **median** | | **157.2 s** | **3.18** | **72 / 138 / 145 s** |
+
+The one job missing from 500/500 ended `PERMANENTLY_FAILED` after four simulated
+failures.
+
+- **Throughput doubles with the workers.** On 1 node the medians are 0.89, 1.76 and
+  3.48, close to the 0.90, 1.80 and 3.60 that the simulated work allows.
+- **1 against 3 nodes: no difference detected at 2 and 4 workers.** The medians are
+  0.016 and 0.033 jobs/sec apart, and runs of a single setup spread over up to 0.031
+  and 0.120. At 8 workers the medians are 0.30 apart, just over the spread within
+  each setup (0.29 and 0.27), but the two ranges overlap. Three runs do not settle
+  that one.
+- **Much of the spread at 8 workers comes from the end of a run.** Once nothing is
+  left that can start, workers idle until the last jobs and retries finish. In both
+  setups the slowest run is the one where workers idled the most.
+
+**Overhead per job run.** From the worker logs: the time between one job arriving
+and the next, minus the simulated work, for each worker until it first found the
+queue empty.
+
+| Workers | 1 node, each round | 3 nodes, each round | Largest possible rounding error |
+|---|---|---|---|
+| 2 | 24, 21, 21 ms | 45, 44, 33 ms | 4 ms |
+| 4 | 29, 20, 21 ms | 38, 44, 37 ms | 7 ms |
+| 8 | 29, 23, 11 ms | 49, 43, 38 ms | 15 ms |
+
+Three nodes cost about 20 ms more per run. That is about 1% of a 2 s job, too
+little to show in throughput. The log times have 1 s resolution. The error stays
+small because each worker's times are only rounded at the first and last job of a
+long series.
+
+### The coordinator alone
+
+`cmd/ceiling` submits every job first, then starts a number of pollers together.
+Each only calls `PollJob` and `CompleteJob` until the queue is empty. Times are
+medians of the three runs.
+
+1 node:
+
+| Pollers | Jobs/sec, each round | Median | PollJob p50 / p99 (ms) | CompleteJob p50 / p99 (ms) |
+|---|---|---|---|---|
+| 1 | 106, 89, 111 | **106** | 4.9 / 7.3 | 4.9 / 7.6 |
+| 4 | 144, 183, 152 | **152** | 12.9 / 20.0 | 12.9 / 20.0 |
+| 8 | 353, 379, 379 | **379** (+149%) | 10.5 / 19.0 | 10.4 / 18.8 |
+| 16 | 704, 702, 648 | **702** (+85%) | 11.2 / 20.3 | 11.1 / 20.2 |
+| 32 | 1330, 1193, 975 | **1193** (+70%) | 13.0 / 22.5 | 12.9 / 22.5 |
+| 64 | 1848, 2642, 2415 | **2415** (+102%) | 13.0 / 24.0 | 12.9 / 23.6 |
+| 128 | 3442, 3395, 3485 | **3442** (+42%) | 18.0 / 33.2 | 17.8 / 32.5 |
+
+3 nodes:
+
+| Pollers | Jobs/sec, each round | Median | PollJob p50 / p99 (ms) | CompleteJob p50 / p99 (ms) |
+|---|---|---|---|---|
+| 1 | 37, 35, 37 | **37** | 13.9 / 20.6 | 13.8 / 20.9 |
+| 4 | 49, 54, 54 | **54** | 37.1 / 59.0 | 37.1 / 58.9 |
+| 8 | 96, 96, 95 | **96** (+79%) | 41.8 / 62.2 | 41.6 / 62.2 |
+| 16 | 166, 153, 160 | **160** (+67%) | 49.9 / 74.2 | 49.8 / 73.9 |
+| 32 | 206, 246, 269 | **246** (+54%) | 64.5 / 100.1 | 64.2 / 100.3 |
+| 64 | 361, 301, 363 | **361** (+47%) | 87.0 / 157.9 | 85.3 / 158.0 |
+| 128 | 428, 511, 497 | **497** (+38%) | 116.9 / 267.8 | 121.2 / 269.0 |
+
+- **At least 3,442 jobs/sec on 1 node and at least 497 on 3.** Both were still
+  rising at 128 pollers, by 42% and 38%, so these are not ceilings.
+- **The measuring tool was not the limit.** It used at most 0.9 of the laptop's 10
+  cores, and no coordinator used more than 1.8.
+- **From 1 to 4 pollers on 1 node, throughput barely rose:** 106 to 152 jobs/sec.
+  From there it rose steadily. The cause is not known.
+- **Raft snapshots were suspected of slowing the coordinator. These runs do not show
+  it.** In the 17 runs with enough time on both sides of a leader's snapshot
+  (coordinator alone and whole job), the rate afterwards was between 11% lower and
+  22% higher, with a median change of -1%. Using only the time before snapshots
+  gives the same verdicts.
+
+### The whole job
+
+The same, but each poller also does a worker's two writes between the calls: its
+execution record and the shared effect store. This is `cmd/ceiling`'s full mode.
+
+| Nodes | Pollers | Jobs/sec, each round | Median | PollJob p50 / p99 (ms) | Record file p50 / p99 (ms) | Effect store p50 / p99 (ms) | Effect store mean (ms) | CompleteJob p50 / p99 (ms) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 1 | 68.9, 56.8, 66.9 | **66.9** | 5.0 / 7.7 | 2.8 / 4.0 | 0.9 / 1.7 | 0.9 | 6.4 / 7.5 |
+| 1 | 4 | 80.8, 73.4, 75.2 | **75.2** | 13.7 / 27.1 | 4.0 / 10.5 | 13.0 / 140.3 | 21.7 | 12.0 / 26.7 |
+| 1 | 8 | 77.8, 74.2, 76.9 | **76.9** | 14.6 / 30.2 | 4.7 / 11.1 | 19.4 / 1049.7 | 70.8 | 12.5 / 28.2 |
+| 1 | 16, 32, 64 | all 9 runs hit the store's 5 s lock limit | none | | | | | |
+| 3 | 1 | 28.5, 27.7, 29.4 | **28.5** | 15.6 / 19.8 | 4.0 / 6.0 | 0.9 / 1.9 | 0.9 | 14.6 / 19.4 |
+| 3 | 4 | 40.8, 40.7, 40.0 | **40.7** | 29.1 / 51.2 | 8.2 / 14.2 | 24.4 / 122.0 | 30.9 | 28.8 / 47.4 |
+| 3 | 8 | 38.7, 38.9, 38.3 | **38.7** | 30.6 / 56.1 | 8.4 / 14.6 | 36.5 / 1670.4 | 135.5 | 30.9 / 53.7 |
+| 3 | 16, 32, 64 | all 9 runs hit the store's 5 s lock limit | none | | | | | |
+
+- **The limit is about 77 jobs/sec on 1 node and 41 on 3,** reached at 4 pollers.
+- **The limit is in the effect store step.** With 8 pollers on 1 node, the
+  coordinator alone does 379 jobs/sec and the whole job 77. From 4 to 8 pollers the
+  effect store's mean time grows from 22 to 71 ms, and the other steps barely
+  change. On 3 nodes it grows from 31 to 136 ms.
+- **From 16 pollers up, no run finished.** One poller always waited more than 5 s for
+  the store's lock.
+
+Real workers agree, using the load test with no simulated work and no failures:
+
+| Nodes | Workers | Real workers, each round (jobs/sec) | Median | Full mode, same number of pollers | Effect writes that hit the 5 s limit |
+|---|---|---|---|---|---|
+| 1 | 4 | 80.5, 74.4, 78.1 | **78.1** | 75.2 (workers +3.9%) | 0, 0, 0 |
+| 1 | 16 | 82.2, 77.6, 74.1 | **77.6** | none: every run timed out | 0, 1, 1 |
+| 3 | 4 | 36.9, 35.0, 36.5 | **36.5** | 40.7 (workers -10.3%) | 0, 0, 0 |
+| 3 | 16 | 30.0, 30.4, 32.0 | **30.4** | none: every run timed out | 10, 4, 9 |
+
+### Why the effect store is slow
+
+Alone, with one writer, the store applies about 2,500 effects per second. So its own
+speed is not the limit. Two explanations were tested, without a cluster.
+
+**A busy disk.** One writer, so nobody waits for the lock, while goroutines append
+to their own files and flush them to the disk without a break:
+
+| Flushers | Effects/sec | Effect step p50 | Mean | p99 | Flushes/sec by each flusher, all rounds |
+|---|---|---|---|---|---|
+| 0 | 2545.4 | 0.4 ms | 0.4 ms | 0.6 ms | none |
+| 1 | 300.3 | 3.6 ms | 3.3 ms | 7.6 ms | 279-364 |
+| 2 | 54.4 | 17.9 ms | 18.4 ms | 29.0 ms | 172-178 |
+| 4 | 32.9 | 30.6 ms | 30.4 ms | 46.8 ms | 106-120 |
+
+**Writers asleep while the lock is free.** Several writers with nothing else using
+the disk, each pausing about as long as a poller's other steps take. A writer that
+finds the lock taken sleeps before it tries again, so the lock can go unused:
+
+| Writers | Average pause | Effects/sec, each round | Median | If waiting cost nothing | Full mode, 1 node | Effect step mean | Full mode's mean |
+|---|---|---|---|---|---|---|---|
+| 4 | 32.2 ms | 116.4, 116.2, 115.0 | **116.2** | 123 | 75.2 | 2.2 ms | 21.7 ms |
+| 8 | 33.5 ms | 217.6, 220.2, 218.0 | **218.0** | 236 | 76.9 | 3.1 ms | 70.8 ms |
+
+- **The evidence points to the busy disk.** It makes a write up to about 80 times
+  slower with nobody waiting for the lock. In full mode the step's p50 with 4
+  pollers, 13.0 ms on 1 node and 24.4 ms on 3, is inside that range.
+- **Sleeping writers alone do not explain it.** With a quiet disk, waiting for the
+  lock cost 5% and 8%, and throughput was well above full mode's.
+- **It fits the limits.** Only one effect is applied at a time, so 77 and 41
+  jobs/sec are one effect every 13.0 and 24.6 ms. Three nodes also flush their logs
+  to the same disk, where one node flushes one.
+
+**Not known:**
+
+- How much the sleeping adds when the disk is busy. The two were not tested
+  together. Slower writes mean longer waits, so it probably adds something.
+- Whether the flushers match full mode's disk load. They flush without a break, and
+  Raft's own flushes were not counted. The test shows that a busy disk can slow the
+  store this much, not that full mode's disk is exactly that busy.
+- Why flushing one file slows a write to another.
+
+The 5 s lock timeouts need neither Raft nor a busy disk. With 4, 8 or 16 writers
+using only the store and never pausing, all nine runs hit the limit, because one or
+two writers took nearly all the turns.
+
+### Limits of these measurements
+
+- One laptop (Apple M2 Pro, 10 cores). All nodes, the workers and the measuring tool
+  share it, and one disk. Three nodes on three machines would not share a disk, so
+  the gap between 1 and 3 nodes could be very different.
+- Simulated work, and an "effect" that is a row in a local SQLite file.
+- Three runs per setup. The same setup sometimes varied a lot: 1,848 to 2,642
+  jobs/sec with 64 pollers on 1 node.
+- The pollers send no heartbeats and do nothing between jobs, so the coordinator's
+  figures are for dispatching and completing jobs only.
