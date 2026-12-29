@@ -31,6 +31,14 @@ type result struct {
 
 	Steps []stepStats `json:"steps"`
 
+	// BusiestShare is how much of the work one writer did, 0 to 1 (store mode).
+	BusiestShare float64 `json:"busiest_writer_share,omitempty"`
+
+	// PauseMS is the average pause before an effect, as it really was, and
+	// Flushes is each flusher's syncs per second (store mode).
+	PauseMS float64   `json:"pause_ms,omitempty"`
+	Flushes []float64 `json:"flushes_per_second,omitempty"`
+
 	// Cores is the average number of cores each process kept busy during the
 	// timed part. In full mode, cmd/ceiling's includes the effect store.
 	Cores map[string]float64 `json:"cores"`
@@ -69,13 +77,35 @@ func newResult(mode string, nodes, concurrency int, samples []sample, start time
 		}
 		r.Steps = append(r.Steps, newStepStats(name, durations))
 	}
-	add("PollJob", func(s sample) time.Duration { return s.poll })
-	if mode == modeFull {
-		add("record file", func(s sample) time.Duration { return s.record })
-		add("effect store", func(s sample) time.Duration { return s.effect })
+	get := map[string]func(sample) time.Duration{
+		stepPoll:     func(s sample) time.Duration { return s.poll },
+		stepRecord:   func(s sample) time.Duration { return s.record },
+		stepEffect:   func(s sample) time.Duration { return s.effect },
+		stepComplete: func(s sample) time.Duration { return s.complete },
 	}
-	add("CompleteJob", func(s sample) time.Duration { return s.complete })
+	for _, name := range stepsOf(mode) {
+		add(name, get[name])
+	}
 	return r
+}
+
+const (
+	stepPoll     = "PollJob"
+	stepRecord   = "record file"
+	stepEffect   = "effect store"
+	stepComplete = "CompleteJob"
+)
+
+// stepsOf lists what a poller does for each job in a mode, in order.
+func stepsOf(mode string) []string {
+	switch mode {
+	case modeFull:
+		return []string{stepPoll, stepRecord, stepEffect, stepComplete}
+	case modeStore:
+		return []string{stepEffect}
+	default:
+		return []string{stepPoll, stepComplete}
+	}
 }
 
 func newStepStats(name string, durations []time.Duration) stepStats {
@@ -141,12 +171,16 @@ func quarterRates(samples []sample, wall time.Duration) [4]float64 {
 func (r *result) print(w io.Writer) {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "──────────── ceiling results ────────────")
-	fmt.Fprintf(w, "setup            : %s mode, %d node(s), %d poller(s)\n", r.Mode, r.Nodes, r.Concurrency)
-	fmt.Fprintf(w, "jobs             : %d, all COMPLETED on the first attempt on every node\n", r.Jobs)
-	if r.Mode == modeFull {
+	if r.Mode == modeStore {
+		fmt.Fprintf(w, "setup            : %s mode, no cluster, %d writer(s)\n", r.Mode, r.Concurrency)
+	} else {
+		fmt.Fprintf(w, "setup            : %s mode, %d node(s), %d poller(s)\n", r.Mode, r.Nodes, r.Concurrency)
+		fmt.Fprintf(w, "jobs             : %d, all COMPLETED on the first attempt on every node\n", r.Jobs)
+		fmt.Fprintf(w, "submit (untimed) : %.3f s\n", r.SubmitSec)
+	}
+	if r.Mode != modeCoordinator {
 		fmt.Fprintf(w, "applied effects  : %d, one per job\n", r.Jobs)
 	}
-	fmt.Fprintf(w, "submit (untimed) : %.3f s\n", r.SubmitSec)
 	fmt.Fprintf(w, "started at       : %s\n", r.StartedAt.Format("2006-01-02 15:04:05.000 -0700"))
 	fmt.Fprintf(w, "wall-clock time  : %.3f s\n", r.WallSec)
 	fmt.Fprintf(w, "throughput       : %.2f jobs/sec\n", r.JobsPerSec)
@@ -154,6 +188,11 @@ func (r *result) print(w io.Writer) {
 		r.Quarters[0], r.Quarters[1], r.Quarters[2], r.Quarters[3])
 	for _, s := range r.Steps {
 		fmt.Fprintf(w, "%-12s (ms): mean %.2f  p50 %.2f  p99 %.2f\n", s.Name, s.Mean, s.P50, s.P99)
+	}
+	if r.Mode == modeStore {
+		fmt.Fprintf(w, "busiest writer   : %.0f%% of the effects\n", 100*r.BusiestShare)
+		fmt.Fprintf(w, "average pause    : %.2f ms\n", r.PauseMS)
+		fmt.Fprintf(w, "flushes per sec  : %s\n", joinRates(r.Flushes))
 	}
 	fmt.Fprint(w, "CPU (cores busy) :")
 	names := make([]string, 0, len(r.Cores))

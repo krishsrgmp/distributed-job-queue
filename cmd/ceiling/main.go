@@ -7,12 +7,17 @@
 // worker's steps with no simulated work until the queue is empty. The time runs
 // from the start to the last acknowledged completion.
 //
-// Two modes:
+// Three modes:
 //
 //	coordinator  PollJob, CompleteJob
 //	full         PollJob, execution record, shared effect store, CompleteJob
+//	store        shared effect store only
 //
-// It needs a new cluster with no workers and no jobs:
+// Store mode needs no cluster, only a new --effects-dir. It shows how fast the
+// store is with nothing else using the disk. Two options add back one thing at a
+// time: --flushers keeps the disk busy, and --pause gives each writer something
+// else to do between two effects, as a poller has in full mode. The others need a new cluster with
+// no workers and no jobs:
 //
 //	./start-system.sh 0
 //
@@ -27,7 +32,9 @@
 // store, so scripts/ceiling.sh records it as the outcome and goes on.
 //
 // With --summarize DIR it measures nothing. It reads the runs scripts/ceiling.sh
-// saved in DIR and prints the results and where throughput stops rising.
+// saved in DIR and prints the results and where throughput stops rising. With
+// --full-runs DIR as well, it compares store mode with the full mode runs there.
+// --summarize-store DIR does the same for the runs scripts/store.sh saved.
 package main
 
 import (
@@ -55,6 +62,7 @@ const (
 
 	modeCoordinator = "coordinator"
 	modeFull        = "full"
+	modeStore       = "store"
 
 	submitConcurrency = 64
 	submitTimeout     = 10 * time.Second
@@ -73,20 +81,30 @@ type options struct {
 	dbs          []string
 	effectsDir   string
 	pidFile      string
+
+	// Store mode only.
+	duration time.Duration // if set, stop after this long; jobs is then a limit
+	flushers int
+	pause    time.Duration // average, between a writer's effects
 }
 
 func main() {
 	var o options
-	flag.StringVar(&o.mode, "mode", "", "what each poller does per job: coordinator or full")
+	flag.StringVar(&o.mode, "mode", "", "what each poller does per job: coordinator, full or store")
 	flag.IntVar(&o.concurrency, "concurrency", 0, "number of pollers, each with its own client")
 	flag.IntVar(&o.jobs, "jobs", 0, "number of jobs to submit before the timed part")
 	flag.DurationVar(&o.minWall, "min-wall", 0, "fail if the timed part is shorter than this")
 	coordinators := flag.String("coordinators", defaultCoordinators, "comma-separated coordinator gRPC addresses")
 	dbs := flag.String("db", defaultDBs, "comma-separated SQLite files to check, one per node")
-	flag.StringVar(&o.effectsDir, "effects-dir", "data/effects", "directory for the records and the shared effect store (full mode)")
+	flag.StringVar(&o.effectsDir, "effects-dir", "data/effects", "directory for the records and the shared effect store (full and store mode)")
 	flag.StringVar(&o.pidFile, "pids", ".pids", "start-system.sh's PID file, to read each coordinator's CPU time")
+	flag.DurationVar(&o.duration, "duration", 0, "store mode: stop after this long instead of after --jobs, which becomes a limit")
+	flag.IntVar(&o.flushers, "flushers", 0, "store mode: also run this many goroutines that append to their own file and sync it, in a loop")
+	flag.DurationVar(&o.pause, "pause", 0, "store mode: average wait before each effect; each wait is random, from 0.6 to 1.4 times this")
 	out := flag.String("out", "", "also write the result to this file, as JSON")
 	summarizeDir := flag.String("summarize", "", "print a summary of the runs saved in this directory, and measure nothing")
+	fullRuns := flag.String("full-runs", "", "with --summarize: also compare its store mode runs with the full mode runs saved in this directory")
+	storeDir := flag.String("summarize-store", "", "print a summary of the runs scripts/store.sh saved in this directory, and measure nothing")
 	risingAt := flag.Int("rising-at", 0, "with --summarize: print only the setups (mode nodes) still rising from half this concurrency to this one")
 	flag.Parse()
 
@@ -102,11 +120,38 @@ func main() {
 			return
 		}
 		printSummary(os.Stdout, runs)
+		if *fullRuns != "" {
+			full, err := loadRuns(*fullRuns)
+			if err != nil {
+				log.Fatalf("ceiling: %v", err)
+			}
+			printStoreComparison(os.Stdout, runs, full)
+		}
 		return
 	}
 
-	if o.mode != modeCoordinator && o.mode != modeFull {
-		log.Fatalf("ceiling: --mode must be %s or %s, got %q", modeCoordinator, modeFull, o.mode)
+	if *storeDir != "" {
+		runs, err := loadStoreTests(*storeDir)
+		if err != nil {
+			log.Fatalf("ceiling: %v", err)
+		}
+		printStoreTests(os.Stdout, runs)
+		return
+	}
+
+	if o.mode != modeStore && (o.duration != 0 || o.flushers != 0 || o.pause != 0) {
+		log.Fatalf("ceiling: --duration, --flushers and --pause are for --mode %s only", modeStore)
+	}
+	if o.duration < 0 || o.flushers < 0 || o.pause < 0 {
+		log.Fatalf("ceiling: --duration, --flushers and --pause cannot be negative")
+	}
+	run := measure
+	switch o.mode {
+	case modeCoordinator, modeFull:
+	case modeStore:
+		run = measureStore
+	default:
+		log.Fatalf("ceiling: --mode must be %s, %s or %s, got %q", modeCoordinator, modeFull, modeStore, o.mode)
 	}
 	if o.concurrency < 1 || o.jobs < 1 {
 		log.Fatalf("ceiling: --concurrency and --jobs must be 1 or more")
@@ -114,7 +159,7 @@ func main() {
 	o.coordinators = splitCSV(*coordinators)
 	o.dbs = splitCSV(*dbs)
 
-	r, err := measure(o)
+	r, err := run(o)
 	if errors.Is(err, errStoreTimeout) {
 		log.Printf("ceiling: FAILED: %v", err)
 		os.Exit(exitStoreTimeout)
@@ -195,7 +240,7 @@ func measure(o options) (*result, error) {
 	samples, start, wall, runErr := runPollers(pollers)
 	after, cpuErr := sampleCPU(coordinators)
 	if runErr != nil {
-		return nil, fmt.Errorf("after %d of %d jobs and %s: %w", len(samples), len(ids), wall.Round(time.Millisecond), runErr)
+		return nil, stoppedEarly(len(samples), len(ids), wall, runErr)
 	}
 	if cpuErr != nil {
 		return nil, cpuErr
@@ -228,12 +273,24 @@ func measure(o options) (*result, error) {
 		}
 	}
 
-	r := newResult(o.mode, len(nodes), o.concurrency, samples, start, wall, submitTook, cpuUsage(before, after))
+	if err := checkWall(wall, o); err != nil {
+		return nil, err
+	}
+	return newResult(o.mode, len(nodes), o.concurrency, samples, start, wall, submitTook, cpuUsage(before, after)), nil
+}
+
+// stoppedEarly says how far a failed run got. The summary reads this text from
+// the output of a run that timed out: see stoppedAfter.
+func stoppedEarly(done, jobs int, wall time.Duration, err error) error {
+	return fmt.Errorf("after %d of %d jobs and %s: %w", done, jobs, wall.Round(time.Millisecond), err)
+}
+
+func checkWall(wall time.Duration, o options) error {
 	if wall < o.minWall {
-		return nil, fmt.Errorf("the timed part took %s, less than --min-wall %s; use more than %d jobs",
+		return fmt.Errorf("the timed part took %s, less than --min-wall %s; use more than %d jobs",
 			wall.Round(time.Millisecond), o.minWall, o.jobs)
 	}
-	return r, nil
+	return nil
 }
 
 // submitAll submits n jobs and returns their ids. One client is shared, as in

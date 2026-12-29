@@ -10,25 +10,30 @@
 # snapshot, is then run with 128. Every setup runs once per round, so slow drift
 # (heat, background work) is spread over all of them.
 #
-# Environment, for short trial runs:
+# With MODES=store it measures only the shared effect store, with no cluster:
+#   MODES=store CONCURRENCY="1 4 8 16" scripts/ceiling.sh OUTDIR
+#
+# Environment. All but MODES are for short trial runs:
+#   MODES        what to run (default "coordinator full workers"), or store
 #   JOBS         jobs for every run, instead of the table in jobs_for. Also turns
 #                off the minimum run time.
 #   ROUNDS       runs of each setup (default 3)
 #   CONCURRENCY  poller counts (default "1 4 8 16 32 64")
 #
-# Every run WIPES data/ and logs/ and starts a new cluster. The script refuses to
-# start while .pids exists.
+# Every run WIPES data/ and logs/ and starts a new cluster, except in store mode,
+# which leaves both alone. The script refuses to start while .pids exists.
 #
 # Each run gets a folder in OUTDIR, e.g. OUTDIR/round1-full-nodes3-c16:
 #   output.txt   everything start-system.sh, the tool and stop-system.sh said
 #   result.json  the measurements (cmd/ceiling runs only)
 #   applied.db   when each effect was applied (load test runs only)
-#   logs/        every process's log
+#   effects/     the effect store (store mode only)
+#   logs/        every process's log (not in store mode)
 #   meta.txt     commit, checksums, flags, power source, times and exit code
 # OUTDIR/summary.txt has every run, the medians and the ceilings.
 #
 # The first failed run stops the script, with one exception. With too many pollers
-# in full mode, one can wait longer for the effect store's lock than its 5 s limit.
+# in full or store mode, one can wait longer for the effect store's lock than its 5 s limit.
 # That run has failed and gets no result, but more tries would not help, so it is
 # recorded as exit code 3 and the script goes on. Ctrl-C stops the cluster, then
 # exits.
@@ -46,6 +51,7 @@ WORKER_RUN_FLAGS="--work-min 0 --work-max 0 --failure-rate 0"
 LOADTEST_TIMEOUT=10m
 MIN_SECONDS=20         # shortest timed part of a cmd/ceiling run
 MIN_WORKER_SECONDS=30  # shortest load test
+MIN_STORE_SECONDS=10   # shortest timed part of a store mode run
 STORE_TIMEOUT=3        # cmd/ceiling's exit code for an effect store timeout
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -60,6 +66,14 @@ die() {
 ROUNDS="${ROUNDS-3}"
 read -r -a CONCURRENCIES <<< "${CONCURRENCY-1 4 8 16 32 64}"
 [[ ${#CONCURRENCIES[@]} -gt 0 ]] || die "CONCURRENCY is empty"
+read -r -a MODE_LIST <<< "${MODES-coordinator full workers}"
+[[ ${#MODE_LIST[@]} -gt 0 ]] || die "MODES is empty"
+for v in "${MODE_LIST[@]}"; do
+  case "$v" in
+    coordinator|full|workers|store) ;;
+    *) die "MODES can hold coordinator, full, workers and store, got \"$v\"" ;;
+  esac
+done
 for v in "${JOBS-1}" "$ROUNDS" "${CONCURRENCIES[@]}"; do
   case "$v" in
     ''|0*|*[!0-9]*) die "JOBS, ROUNDS and CONCURRENCY must be whole numbers, 1 or more, got \"$v\"" ;;
@@ -68,10 +82,11 @@ done
 if [[ -n "${JOBS+set}" ]]; then
   MIN_SECONDS=0
   MIN_WORKER_SECONDS=0
+  MIN_STORE_SECONDS=0
 fi
 
 # jobs_for MODE NODES C prints the job count for a setup: about 30 s of work, or
-# 45 s for the load test, at the rate seen in trial runs. A setup that turns out
+# 45 s for the load test and 15 s for store mode, at the rate seen in trial runs. A setup that turns out
 # to be faster fails on the minimum run time instead of giving a short result.
 jobs_for() {
   if [[ -n "${JOBS+set}" ]]; then
@@ -102,6 +117,8 @@ jobs_for() {
     full-nodes3-c1)          echo 1000 ;;
     full-nodes3-c2|full-nodes3-c16|full-nodes3-c32|full-nodes3-c64|full-nodes3-c128) echo 1200 ;;
     full-nodes3-c4|full-nodes3-c8) echo 1400 ;;
+    store-nodes0-c1)         echo 28000 ;;
+    store-nodes0-c4|store-nodes0-c8|store-nodes0-c16) echo 35000 ;;
     workers-nodes1-c4)       echo 4000 ;;
     workers-nodes1-c16)      echo 3200 ;;
     workers-nodes3-c4)       echo 2000 ;;
@@ -157,6 +174,7 @@ finished() { [[ -f "$1/meta.txt" ]] && grep -Eqx "exit: (0|$STORE_TIMEOUT)" "$1/
 # ── Stopping ─────────────────────────────────────────────────────────────────
 
 RUN=""       # folder of the run in progress
+CLUSTER=1    # 0 if that run needs no cluster
 STARTED=0    # 1 once this script may have started a cluster
 TOOL_PID=""  # cmd/ceiling or cmd/loadtest
 
@@ -181,10 +199,13 @@ stop_cluster() {
 
 # close_run saves the run's logs and records how it ended.
 close_run() {
-  if [[ -d logs ]]; then cp -Rp logs "$RUN/logs"; fi
+  # In store mode, logs/ is from some earlier cluster.
+  if [[ "$CLUSTER" -eq 1 && -d logs ]]; then cp -Rp logs "$RUN/logs"; fi
   {
-    # More than one election means the leader changed during the run.
-    echo "elections: $(cat logs/coordinator-*.log 2>/dev/null | grep -c 'coordinator: became leader')"
+    if [[ "$CLUSTER" -eq 1 ]]; then
+      # More than one election means the leader changed during the run.
+      echo "elections: $(cat logs/coordinator-*.log 2>/dev/null | grep -c 'coordinator: became leader')"
+    fi
     echo "power at end: $(power)"
     echo "end: $(now)"
     echo "exit: $1"
@@ -205,7 +226,7 @@ on_exit() {
     stop_cluster >> "$run/output.txt" 2>&1 || echo "ceiling: WARNING: could not stop the cluster cleanly; see $run/output.txt" >&2
     [[ "$code" -ne 0 ]] || code=1 # an unfinished run is never a success
     close_run "$code"
-    echo "ceiling: stopped during $(basename "$run") (exit $code); the cluster is down. See $run" >&2
+    echo "ceiling: stopped during $(basename "$run") (exit $code); no cluster is left running. See $run" >&2
   fi
   exit "$code"
 }
@@ -217,7 +238,8 @@ trap 'exit 143' TERM
 # ── One run ──────────────────────────────────────────────────────────────────
 
 # run_one NAME ROUND MODE NODES C. Mode "workers" is the load test against C real
-# workers. The other modes are cmd/ceiling with C pollers and no workers.
+# workers. The other modes are cmd/ceiling with C pollers and no workers. In mode
+# "store", NODES is 0 and nothing is started.
 run_one() {
   local name="$1" round="$2" mode="$3" nodes="$4" c="$5"
   local dir="$OUT/$name" jobs workers=0 flags="" out n wall tool code=0
@@ -227,6 +249,9 @@ run_one() {
     workers="$c"
     flags="$WORKER_RUN_FLAGS"
     tool=(./bin/loadtest --jobs "$jobs" --timeout "$LOADTEST_TIMEOUT")
+  elif [[ "$mode" == store ]]; then
+    tool=(./bin/ceiling --mode store --concurrency "$c" --jobs "$jobs"
+      --min-wall "${MIN_STORE_SECONDS}s" --effects-dir "$dir/effects" --out "$dir/result.json")
   else
     tool=(./bin/ceiling --mode "$mode" --concurrency "$c" --jobs "$jobs"
       --min-wall "${MIN_SECONDS}s" --out "$dir/result.json")
@@ -255,34 +280,41 @@ run_one() {
       git status --porcelain | sed 's/^/  /'
     fi
     echo "setup: round $round, $mode mode, $nodes node(s), C=$c"
-    echo "start command: ${flags:+WORKER_FLAGS=\"$flags\" }NODES=$nodes ./start-system.sh $workers"
+    if [[ "$nodes" -gt 0 ]]; then
+      echo "start command: ${flags:+WORKER_FLAGS=\"$flags\" }NODES=$nodes ./start-system.sh $workers"
+    fi
     echo "tool command: ${tool[*]}"
     echo "power at start: $(power)"
     echo "start: $(now)"
   } > "$dir/meta.txt"
+  CLUSTER=$((nodes > 0))
   RUN="$dir"
 
-  rm -rf "$ROOT/data" "$ROOT/logs"
+  if [[ "$CLUSTER" -eq 1 ]]; then
+    rm -rf "$ROOT/data" "$ROOT/logs"
 
-  # start-system.sh ignores Ctrl-C, so it always gets to record every PID it
-  # starts. This script acts on the signal as soon as it returns.
-  STARTED=1
-  (trap '' INT TERM HUP; WORKER_FLAGS="$flags" NODES="$nodes" exec ./start-system.sh "$workers") >> "$out" 2>&1 \
-    || die "the cluster did not start"
+    # start-system.sh ignores Ctrl-C, so it always gets to record every PID it
+    # starts. This script acts on the signal as soon as it returns.
+    STARTED=1
+    (trap '' INT TERM HUP; WORKER_FLAGS="$flags" NODES="$nodes" exec ./start-system.sh "$workers") >> "$out" 2>&1 \
+      || die "the cluster did not start"
+  fi
 
   # start-system.sh has just rebuilt the binaries from the current source.
   [[ "$(identity)" == "$IDENTITY" ]] || die "the commit, the binaries or start-system.sh changed since this script started"
 
-  # What node1 really bootstrapped, not what it was asked for.
-  grep "cluster: bootstrapping a new $nodes-node cluster" logs/coordinator-node1.log >> "$dir/meta.txt" \
-    || die "node1's log does not say it bootstrapped a $nodes-node cluster"
+  if [[ "$CLUSTER" -eq 1 ]]; then
+    # What node1 really bootstrapped, not what it was asked for.
+    grep "cluster: bootstrapping a new $nodes-node cluster" logs/coordinator-node1.log >> "$dir/meta.txt" \
+      || die "node1's log does not say it bootstrapped a $nodes-node cluster"
+  fi
 
   # In the background, because bash runs a trap only between foreground commands.
   "${tool[@]}" >> "$out" 2>&1 &
   TOOL_PID=$!
   wait "$TOOL_PID" || code=$?
   TOOL_PID=""
-  [[ "$code" -eq 0 || ( "$mode" == full && "$code" -eq "$STORE_TIMEOUT" ) ]] \
+  [[ "$code" -eq 0 || ( "$code" -eq "$STORE_TIMEOUT" && ( "$mode" == full || "$mode" == store ) ) ]] \
     || die "the run failed: $(tail -n 1 "$out")"
 
   if [[ "$mode" == workers ]]; then
@@ -293,10 +325,12 @@ run_one() {
       || "$MIN_WORKER_SECONDS" -eq 0 ]] || die "the load test took $wall, less than ${MIN_WORKER_SECONDS}s; it needs more jobs"
   fi
 
-  stop_cluster >> "$out" 2>&1 || die "the cluster did not stop"
-  # stop-system.sh counts only processes that were still running.
-  grep -qx "stop-system: $((nodes + workers)) stopped, 0 skipped" "$out" \
-    || die "a coordinator or worker died during the run"
+  if [[ "$CLUSTER" -eq 1 ]]; then
+    stop_cluster >> "$out" 2>&1 || die "the cluster did not stop"
+    # stop-system.sh counts only processes that were still running.
+    grep -qx "stop-system: $((nodes + workers)) stopped, 0 skipped" "$out" \
+      || die "a coordinator or worker died during the run"
+  fi
   if [[ "$mode" == workers ]]; then
     cp data/effects/applied.db "$dir/"
     # A real worker reports such a job as failed, and it is retried.
@@ -315,14 +349,16 @@ run_one() {
 
 # plan C... prints one line per run: round, mode, nodes, C.
 plan() {
-  local round c mode nodes
+  local round c mode nodes node_counts
   for ((round = 1; round <= ROUNDS; round++)); do
     for c in "$@"; do
-      for mode in coordinator full workers; do
+      for mode in "${MODE_LIST[@]}"; do
         # The real workers come right after full mode at the same C, and both
         # cluster sizes back to back: those are the closest comparisons.
         [[ "$mode" != workers || "$WORKER_COUNTS" == *" $c "* ]] || continue
-        for nodes in "${NODE_COUNTS[@]}"; do
+        node_counts=("${NODE_COUNTS[@]}")
+        [[ "$mode" != store ]] || node_counts=(0)
+        for nodes in "${node_counts[@]}"; do
           echo "$round $mode $nodes $c"
         done
       done

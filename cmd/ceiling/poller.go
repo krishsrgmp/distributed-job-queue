@@ -34,8 +34,8 @@ func asStoreTimeout(err error) error {
 	return err
 }
 
-// sample is how long each step of one job took. record and effect stay 0 in
-// coordinator mode.
+// sample is how long each step of one job took. A step that the mode does not
+// have stays 0.
 type sample struct {
 	poll, record, effect, complete time.Duration
 	doneAt                         time.Duration // acknowledged, since the common start
@@ -44,12 +44,16 @@ type sample struct {
 // poller does what a worker does for each job, without the simulated work, the
 // failures, the heartbeats and the logging. Like a worker process, it has its
 // own client and, in full mode, its own record file and its own handle on the
-// shared effect store.
+// shared effect store. In store mode it has only the last of these.
 type poller struct {
 	id      string
-	c       *client.Client
-	records *effects.Writer       // nil in coordinator mode
+	c       *client.Client        // nil in store mode
+	records *effects.Writer       // only in full mode
 	applied *effects.AppliedStore // nil in coordinator mode
+	jobs    *jobList              // only in store mode, as are the next three
+	stopAt  time.Duration         // since the start; 0 means when jobs runs out
+	pause   time.Duration         // average, before each effect
+	paused  time.Duration         // the time really spent pausing
 	samples []sample
 }
 
@@ -73,7 +77,9 @@ func newPoller(id string, o options) (*poller, error) {
 }
 
 func (p *poller) close() {
-	p.c.Close()
+	if p.c != nil {
+		p.c.Close()
+	}
 	if p.records != nil {
 		p.records.Close()
 	}
@@ -128,6 +134,9 @@ func runPollers(pollers []*poller) (samples []sample, start time.Time, wall time
 // run takes jobs until the queue is empty. Nothing is submitted or requeued
 // during a run that counts, so an empty queue stays empty.
 func (p *poller) run(ctx context.Context, start time.Time) error {
+	if p.jobs != nil {
+		return p.runStore(ctx, start)
+	}
 	for ctx.Err() == nil {
 		var s sample
 		t := time.Now()
@@ -165,18 +174,8 @@ func (p *poller) run(ctx context.Context, start time.Time) error {
 			}
 			s.record = lap()
 
-			winner, won, err := p.applied.Apply(effects.Applied{
-				JobID:       job.Id,
-				ExecutionID: execution,
-				WorkerID:    p.id,
-				Attempt:     job.Attempt,
-				AtUnixNano:  time.Now().UnixNano(),
-			})
-			if err != nil {
-				return asStoreTimeout(err)
-			}
-			if !won {
-				return fmt.Errorf("job %s already had an effect, from %s", job.Id, winner.WorkerID)
+			if err := p.apply(job.Id, execution, job.Attempt); err != nil {
+				return err
 			}
 			s.effect = lap()
 		}
@@ -191,6 +190,25 @@ func (p *poller) run(ctx context.Context, start time.Time) error {
 		s.complete = lap()
 		s.doneAt = t.Sub(start)
 		p.samples = append(p.samples, s)
+	}
+	return nil
+}
+
+// apply applies a job's effect in the shared store. Full and store mode both use
+// it, so their times for this step are comparable.
+func (p *poller) apply(jobID, execution string, attempt int32) error {
+	winner, won, err := p.applied.Apply(effects.Applied{
+		JobID:       jobID,
+		ExecutionID: execution,
+		WorkerID:    p.id,
+		Attempt:     attempt,
+		AtUnixNano:  time.Now().UnixNano(),
+	})
+	if err != nil {
+		return asStoreTimeout(err)
+	}
+	if !won {
+		return fmt.Errorf("job %s already had an effect, from %s", jobID, winner.WorkerID)
 	}
 	return nil
 }

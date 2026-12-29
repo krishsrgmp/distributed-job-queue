@@ -120,16 +120,28 @@ func TestLoadRunsSkipsUnfinished(t *testing.T) {
 	write("round3-full-nodes3-c16", "meta.txt", "commit: x\n") // interrupted
 	write("round1-full-nodes3-c16.unfinished-1", "meta.txt", "exit: 0\n")
 
-	write("round3-full-nodes1-c64", "meta.txt", "exit: 3\n") // timed out: no result.json
+	// Timed out: no result.json, but the output says how far it got.
+	write("round3-full-nodes1-c64", "meta.txt", "exit: 3\n")
+	write("round3-full-nodes1-c64", "output.txt",
+		"2026/12/28 14:01:37 ceiling: FAILED: after 357 of 1500 jobs and 5.046s: poller-030: effect store lock timeout: database is locked\n")
+	// Store mode has no logs directory.
+	write("round1-store-nodes0-c8", "meta.txt", "exit: 0\n")
+	write("round1-store-nodes0-c8", "result.json", `{"mode": "store", "jobs": 9, "jobs_per_second": 3}`)
 
 	runs, err := loadRuns(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs) != 3 {
-		t.Fatalf("got %d runs, want the 2 finished ones and the timeout: %+v", len(runs), runs)
+	if len(runs) != 4 {
+		t.Fatalf("got %d runs, want the 3 finished ones and the timeout: %+v", len(runs), runs)
 	}
-	workers, full, timeout := runs[0], runs[1], runs[2]
+	store, workers, full, timeout := runs[0], runs[1], runs[2], runs[3]
+	if store.setup != (setup{modeStore, 0}) || store.concurrency != 8 || !near(store.res.JobsPerSec, 3) {
+		t.Errorf("store mode run = %+v", store)
+	}
+	if got := timeout.failure(); got != "failed: effect store timeout after 357 of 1500 jobs and 5.046s" {
+		t.Errorf("the timeout is described as %q", got)
+	}
 	if !timeout.timedOut || timeout.concurrency != 64 || workers.timedOut || full.timedOut {
 		t.Errorf("only the C=64 run timed out, got %+v", runs)
 	}
@@ -173,9 +185,10 @@ func TestTimeoutsAreNotAveragedAway(t *testing.T) {
 func TestSummaryTablesAreRegular(t *testing.T) {
 	runs := slices.Concat(runAt(modeFull, 3, 4, 100), snapped(runAt(modeFull, 3, 8, 100), 90),
 		[]savedRun{{round: 1, setup: setup{modeFull, 3}, concurrency: 16, timedOut: true}},
-		runAt(modeCoordinator, 1, 4, 100), runAt(modeWorkers, 3, 4, 90), runAt(modeWorkers, 3, 16, 90), runAt(modeWorkers, 1, 4, 90))
+		runAt(modeStore, 0, 4, 500), runAt(modeCoordinator, 1, 4, 100), runAt(modeWorkers, 3, 4, 90), runAt(modeWorkers, 3, 16, 90), runAt(modeWorkers, 1, 4, 90))
 	var b strings.Builder
 	printSummary(&b, runs)
+	printStoreComparison(&b, slices.Concat(runAt(modeStore, 0, 4, 500), runAt(modeStore, 0, 8, 500), runAt(modeStore, 0, 16, 500)), runs)
 	want := 0
 	for _, line := range strings.Split(b.String(), "\n") {
 		if !strings.HasPrefix(line, "|") {

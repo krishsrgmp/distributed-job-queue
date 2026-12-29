@@ -62,26 +62,11 @@ type cpuSample struct {
 // 10 ms on macOS and 1 s on Linux, and this process's own from the kernel.
 func sampleCPU(procs []proc) (cpuSample, error) {
 	s := cpuSample{used: map[string]time.Duration{}}
-	pids := make([]string, len(procs))
-	for i, p := range procs {
-		pids[i] = strconv.Itoa(p.pid)
-	}
-	out, err := exec.Command("ps", "-o", "pid=,time=", "-p", strings.Join(pids, ",")).Output()
-	if err != nil {
-		return s, fmt.Errorf("ps for coordinator PIDs %v: %w", pids, err)
-	}
-	byPID, err := parsePS(string(out))
-	if err != nil {
-		return s, err
-	}
-	for _, p := range procs {
-		used, ok := byPID[p.pid]
-		if !ok {
-			return s, fmt.Errorf("coordinator %s (pid %d) is not running", p.name, p.pid)
+	if len(procs) > 0 { // store mode has no coordinators
+		if err := s.addCoordinators(procs); err != nil {
+			return s, err
 		}
-		s.used[p.name] = used
 	}
-
 	var ru syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
 		return s, fmt.Errorf("getrusage: %w", err)
@@ -89,6 +74,29 @@ func sampleCPU(procs []proc) (cpuSample, error) {
 	s.used[self] = time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
 	s.at = time.Now()
 	return s, nil
+}
+
+func (s cpuSample) addCoordinators(procs []proc) error {
+	pids := make([]string, len(procs))
+	for i, p := range procs {
+		pids[i] = strconv.Itoa(p.pid)
+	}
+	out, err := exec.Command("ps", "-o", "pid=,time=", "-p", strings.Join(pids, ",")).Output()
+	if err != nil {
+		return fmt.Errorf("ps for coordinator PIDs %v: %w", pids, err)
+	}
+	byPID, err := parsePS(string(out))
+	if err != nil {
+		return err
+	}
+	for _, p := range procs {
+		used, ok := byPID[p.pid]
+		if !ok {
+			return fmt.Errorf("coordinator %s (pid %d) is not running", p.name, p.pid)
+		}
+		s.used[p.name] = used
+	}
+	return nil
 }
 
 // parsePS reads lines of "<pid> <cpu time>".

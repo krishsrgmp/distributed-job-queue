@@ -37,12 +37,13 @@ type savedRun struct {
 	setup       setup
 	concurrency int
 	timedOut    bool   // failed with exitStoreTimeout, so res is empty
+	stopped     string // if timedOut: how far it got, such as "after 9 of 20 jobs and 5.1s"
 	res         result // for modeWorkers, only Jobs, WallSec and JobsPerSec
 
 	snap snapshotEffect // only for cmd/ceiling's own runs
 }
 
-var runName = regexp.MustCompile(`^round(\d+)-(coordinator|full|workers)-nodes(\d+)-c(\d+)$`)
+var runName = regexp.MustCompile(`^round(\d+)-(coordinator|full|workers|store)-nodes(\d+)-c(\d+)$`)
 
 // loadRuns reads every finished run in dir. A run is finished if its meta.txt
 // says exit: 0, or exit: 3 for an effect store timeout. Renamed runs, such as
@@ -74,6 +75,14 @@ func loadRuns(dir string) ([]savedRun, error) {
 		r.setup.nodes, _ = strconv.Atoi(m[3])
 		r.concurrency, _ = strconv.Atoi(m[4])
 		if r.timedOut {
+			// Only a description, so output without it is not an error.
+			out, err := os.ReadFile(filepath.Join(path, "output.txt"))
+			if err != nil {
+				return nil, err
+			}
+			if m := stoppedAfter.FindSubmatch(out); m != nil {
+				r.stopped = string(m[1])
+			}
 			runs = append(runs, r)
 			continue
 		}
@@ -93,6 +102,10 @@ func loadRuns(dir string) ([]savedRun, error) {
 			if err := json.Unmarshal(data, &r.res); err != nil {
 				return nil, fmt.Errorf("%s: %w", e.Name(), err)
 			}
+			if r.setup.mode == modeStore {
+				runs = append(runs, r) // no cluster, so no logs
+				continue
+			}
 			snaps, err := leaderSnapshots(filepath.Join(path, "logs"), r.res.StartedAt)
 			if err != nil {
 				return nil, err
@@ -104,6 +117,9 @@ func loadRuns(dir string) ([]savedRun, error) {
 	}
 	return runs, nil
 }
+
+// stoppedAfter finds the text written by stoppedEarly.
+var stoppedAfter = regexp.MustCompile(`FAILED: (after \d+ of \d+ jobs and [^\s:]+(?:: \d+% by one writer)?):`)
 
 var (
 	loadTestJobs = regexp.MustCompile(`(?m)^COMPLETED +: (\d+)$`)
@@ -338,16 +354,19 @@ func printSummary(w io.Writer, runs []savedRun) {
 
 	for _, s := range setups(runs) {
 		points := curve(runs, s)
-		fmt.Fprintf(w, "## %s mode, %d node(s)\n\n", s.mode, s.nodes)
-		steps := []string{"PollJob", "CompleteJob"}
-		if s.mode == modeFull {
-			steps = []string{"PollJob", "record file", "effect store", "CompleteJob"}
+		fmt.Fprintf(w, "## %s\n\n", s)
+		steps := stepsOf(s.mode)
+		fmt.Fprintf(w, "| C | Round | Jobs | Wall (s) | Jobs/sec | By quarter |")
+		notes := []string{"Leader snapshot", "Before / after it (jobs/sec)"}
+		if s.mode == modeStore {
+			notes = []string{"Busiest writer's share"}
 		}
-		fmt.Fprintf(w, "| C | Round | Jobs | Wall (s) | Jobs/sec | By quarter | Leader snapshot | Before / after it (jobs/sec) |")
+		fmt.Fprintf(w, " %s |", strings.Join(notes, " | "))
+		blank := strings.Repeat(" |", len(notes)+len(steps)) // for rows without these
 		for _, name := range steps {
 			fmt.Fprintf(w, " %s p50 / p99 (ms) |", name)
 		}
-		fmt.Fprintf(w, " Cores: ceiling | Cores: node1, node2, node3 |\n|%s\n", strings.Repeat("---|", 10+len(steps)))
+		fmt.Fprintf(w, " Cores: ceiling | Cores: node1, node2, node3 |\n|%s\n", strings.Repeat("---|", 8+len(notes)+len(steps)))
 
 		var dropped []string
 		for _, c := range concurrencies(runs, s) {
@@ -359,13 +378,17 @@ func printSummary(w io.Writer, runs []savedRun) {
 				total++
 				if r.timedOut {
 					timedOut++
-					fmt.Fprintf(w, "| %d | %d | | | failed: effect store timeout | | | |%s | |\n", c, r.round, strings.Repeat(" |", len(steps)))
+					fmt.Fprintf(w, "| %d | %d | | | %s | |%s | |\n", c, r.round, r.failure(), blank)
 					continue
 				}
 				fmt.Fprintf(w, "| %d | %d | %d | %.3f | %.1f | %.0f, %.0f, %.0f, %.0f |", c, r.round, r.res.Jobs,
 					r.res.WallSec, r.res.JobsPerSec, r.res.Quarters[0], r.res.Quarters[1], r.res.Quarters[2], r.res.Quarters[3])
-				when, rates := r.snap.cells()
-				fmt.Fprintf(w, " %s | %s |", when, rates)
+				if s.mode == modeStore {
+					fmt.Fprintf(w, " %.0f%% |", 100*r.res.BusiestShare)
+				} else {
+					when, rates := r.snap.cells()
+					fmt.Fprintf(w, " %s | %s |", when, rates)
+				}
 				for _, name := range steps {
 					st := r.res.step(name)
 					fmt.Fprintf(w, " %.2f / %.2f |", st.P50, st.P99)
@@ -387,7 +410,7 @@ func printSummary(w io.Writer, runs []savedRun) {
 			if i > 0 && p.c == 2*points[i-1].c {
 				change = fmt.Sprintf(" (%+.0f%%)", 100*gain(points[i-1], p))
 			}
-			fmt.Fprintf(w, "| **%d** | **median** | | | **%.1f**%s | | | |", p.c, p.rate, change)
+			fmt.Fprintf(w, "| **%d** | **median** | | | **%.1f**%s | |%s", p.c, p.rate, change, strings.Repeat(" |", len(notes)))
 			for _, name := range steps {
 				var p50, p99 []float64
 				for _, r := range runs {
@@ -412,7 +435,79 @@ func printSummary(w io.Writer, runs []savedRun) {
 			fmt.Fprintf(w, "No median, so not part of the verdict: %s.\n\n", strings.Join(dropped, ", "))
 		}
 	}
-	printCrossCheck(w, runs)
+	if slices.ContainsFunc(runs, func(r savedRun) bool { return r.setup.mode == modeWorkers }) {
+		printCrossCheck(w, runs)
+	}
+}
+
+func (s setup) String() string {
+	if s.mode == modeStore {
+		return "store mode, no cluster"
+	}
+	return fmt.Sprintf("%s mode, %d node(s)", s.mode, s.nodes)
+}
+
+// failure describes a run that timed out.
+func (r savedRun) failure() string {
+	return strings.TrimSpace("failed: effect store timeout " + r.stopped)
+}
+
+// printStoreComparison compares the effect store alone with the same store used
+// in full mode, at every C that store mode was run at.
+func printStoreComparison(w io.Writer, store, full []savedRun) {
+	fmt.Fprintf(w, "## The effect store alone against full mode\n\n")
+	fmt.Fprintln(w, "Medians over the runs. The mean is what adds up: C divided by the sum of a job's mean step times is the throughput.")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "| C | Setup | Jobs/sec | Store alone is | Effect store mean (ms) | p50 (ms) | p99 (ms) |")
+	fmt.Fprintln(w, "|---|---|---|---|---|---|---|")
+	alone := setup{modeStore, 0}
+	for _, c := range concurrencies(store, alone) {
+		aloneRate, _ := rateAt(store, alone, c)
+		for _, s := range []setup{alone, {modeFull, 1}, {modeFull, 3}} {
+			runs := store
+			if s != alone {
+				runs = full
+			}
+			var mean, p50, p99 []float64
+			total, timedOut := 0, 0
+			for _, r := range runs {
+				if r.setup != s || r.concurrency != c {
+					continue
+				}
+				total++
+				if r.timedOut {
+					timedOut++
+					continue
+				}
+				st := r.res.step(stepEffect)
+				mean, p50, p99 = append(mean, st.Mean), append(p50, st.P50), append(p99, st.P99)
+			}
+			rate, ok := rateAt(runs, s, c)
+			switch {
+			case total == 0:
+				fmt.Fprintf(w, "| %d | %s | not run | | | | |\n", c, s)
+				continue
+			case !ok:
+				fmt.Fprintf(w, "| %d | %s | none: %d of %d runs timed out | | | | |\n", c, s, timedOut, total)
+				continue
+			}
+			times := ""
+			if s != alone && aloneRate > 0 {
+				times = fmt.Sprintf("%.1f times as fast", aloneRate/rate)
+			}
+			fmt.Fprintf(w, "| %d | %s | %.1f | %s | %.2f | %.2f | %.2f |\n", c, s, rate, times, median(mean), median(p50), median(p99))
+		}
+	}
+}
+
+// rateAt is a setup's median at one concurrency. ok is false if it has none.
+func rateAt(runs []savedRun, s setup, c int) (rate float64, ok bool) {
+	for _, p := range curve(runs, s) {
+		if p.c == c {
+			return p.rate, true
+		}
+	}
+	return 0, false
 }
 
 // concurrencies lists every C a setup was run at, in order, timed out or not.
